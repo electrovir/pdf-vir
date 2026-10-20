@@ -4,7 +4,7 @@ import {check} from '@augment-vir/assert';
 import {removePrefix, removeSuffix} from '@augment-vir/common';
 import {Observable} from 'element-vir';
 import {SpaRouter} from 'spa-router-vir';
-import {DemoThemeClient} from './demo-theme.client.js';
+import {ViraThemeClient} from 'vira';
 import {createDemoLocalDbClient} from './local-db.client.js';
 
 export enum DemoMode {
@@ -41,7 +41,14 @@ export const demoRouter = new SpaRouter<[DemoMode], undefined, undefined>({
 /** Everything the demo page shares: persistence, theming, and the current route. */
 export async function createDemoFrontendState() {
     const localDbClient = await createDemoLocalDbClient();
-    const themeClient = new DemoThemeClient(localDbClient);
+    const themeClient = new ViraThemeClient({
+        storage: {
+            init: localDbClient.value.selectedTheme,
+            save(selection) {
+                void localDbClient.set.selectedTheme(selection);
+            },
+        },
+    });
 
     const frontendState = new Observable({
         /** The default deep equality check crashes on the clients' symbol-keyed internals. */

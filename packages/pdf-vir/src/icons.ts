@@ -5,7 +5,20 @@ import {
     createSizedIcon,
     defineIcon,
     LoaderAnimated24Icon,
-    lucideIcons,
+    LucideCalendarIcon,
+    LucideCaseUpperIcon,
+    LucideCheckIcon,
+    LucideCircleSmallIcon,
+    LucideEyeIcon,
+    LucidePencilIcon,
+    LucidePlusIcon,
+    LucideRotateCcwIcon,
+    LucideSignatureIcon,
+    LucideSquareCheckIcon,
+    LucideTextCursorInputIcon,
+    LucideTrashIcon,
+    LucideZoomInIcon,
+    LucideZoomOutIcon,
     viraIconCssVars,
     viraTheme,
 } from 'vira';
@@ -24,7 +37,7 @@ export const circleMarkPath =
 
 function createAssigneeDotIcon(color: CSSResult) {
     return createSizedIcon(
-        createColoredIcon(lucideIcons.CircleSmall, {
+        createColoredIcon(LucideCircleSmallIcon, {
             'vira-icon-fill-color': color,
             'vira-icon-stroke-color': color,
         }),
@@ -39,7 +52,7 @@ function createAssigneeDotIcon(color: CSSResult) {
  * @category Internal
  */
 export const pdfVirIcons = {
-    add: createSizedIcon(lucideIcons.Plus, 16),
+    add: createSizedIcon(LucidePlusIcon, 16),
     assigneeDots: arrayToObject(
         pdfFormAssigneeColors,
         (color) => {
@@ -52,17 +65,17 @@ export const pdfVirIcons = {
             useRequired: true,
         },
     ),
-    calendar: lucideIcons.Calendar,
-    caseUpper: lucideIcons.CaseUpper,
-    check: lucideIcons.Check,
+    calendar: LucideCalendarIcon,
+    caseUpper: LucideCaseUpperIcon,
+    check: LucideCheckIcon,
     circleMark: defineIcon({
         name: 'CircleMark',
         /* The `viewBox` is taller than the path so the loop draws as a wide oval, like a circled word. */
         svgTemplate: html`
             <svg
                 xmlns="http://www.w3.org/2000/svg"
-                width="24"
-                height="24"
+                width="16"
+                height="16"
                 viewBox="-2 -40 104 180"
                 preserveAspectRatio="none"
                 fill="none"
@@ -74,19 +87,19 @@ export const pdfVirIcons = {
             </svg>
         `,
     }),
-    edit: createSizedIcon(lucideIcons.Pencil, 16),
+    edit: createSizedIcon(LucidePencilIcon, 16),
     everyoneDot: createAssigneeDotIcon(
         viraTheme.colors['vira-grey-foreground-placeholder'].foreground.value,
     ),
     loader: LoaderAnimated24Icon,
-    preview: createSizedIcon(lucideIcons.Eye, 16),
-    reset: createSizedIcon(lucideIcons.RotateCcw, 16),
-    resetZoom: lucideIcons.RotateCcw,
-    save: createSizedIcon(lucideIcons.Check, 16),
-    signature: lucideIcons.Signature,
-    squareCheck: lucideIcons.SquareCheck,
-    textCursorInput: lucideIcons.TextCursorInput,
-    trash: createSizedIcon(lucideIcons.Trash, 16),
-    zoomIn: lucideIcons.ZoomIn,
-    zoomOut: lucideIcons.ZoomOut,
+    preview: createSizedIcon(LucideEyeIcon, 16),
+    reset: createSizedIcon(LucideRotateCcwIcon, 16),
+    resetZoom: LucideRotateCcwIcon,
+    save: createSizedIcon(LucideCheckIcon, 16),
+    signature: LucideSignatureIcon,
+    squareCheck: LucideSquareCheckIcon,
+    textCursorInput: LucideTextCursorInputIcon,
+    trash: createSizedIcon(LucideTrashIcon, 16),
+    zoomIn: LucideZoomInIcon,
+    zoomOut: LucideZoomOutIcon,
 };
