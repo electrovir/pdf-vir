@@ -51,7 +51,12 @@ import {
     PdfVirFormField,
 } from './pdf-vir-form-field.element.js';
 import {defaultPdfVirFormFillerI18n, PdfVirFormFiller} from './pdf-vir-form-filler.element.js';
-import {PdfVir, type PdfVirInputs} from './pdf-vir.element.js';
+import {
+    PdfVir,
+    readPdfScrollPosition,
+    type PdfScrollPosition,
+    type PdfVirInputs,
+} from './pdf-vir.element.js';
 
 /** `ViraDropdown` option values must be strings, so this stands in for previewing every field. */
 const allSignersOptionValue = '';
@@ -244,6 +249,8 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                   },
             isClearConfirmationOpen: false,
             isPreviewing: false,
+            /** Where the editor's viewer was scrolled when the preview opened. */
+            previewScrollPosition: undefined as undefined | PdfScrollPosition,
             /**
              * What was filled in while previewing. Kept between previews but never emitted, so none
              * of it reaches the consumer.
@@ -260,6 +267,9 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                       clientX: number;
                       clientY: number;
                   },
+            editViewer: {
+                current: undefined as undefined | (typeof PdfVir)['InstanceType'],
+            },
             paletteDragListeners: {
                 current: undefined as undefined | AbortController,
             },
@@ -792,6 +802,7 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                     values: state.preview.values,
                     adoptedSignerName: state.preview.signerName,
                     assigneeId: previewAssigneeId,
+                    initialScrollPosition: state.previewScrollPosition,
                     i18n,
                 })}
                     ${listen(PdfVirFormFiller.events.valuesChange, (event) => {
@@ -828,6 +839,11 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                         updateState({
                             selectedFieldIds: [],
                             isPreviewing: true,
+                            previewScrollPosition: state.editViewer.current
+                                ? readPdfScrollPosition({
+                                      element: state.editViewer.current,
+                                  })
+                                : undefined,
                         });
                     })}
                 ></${ViraButton}>
@@ -1057,7 +1073,11 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                             </div>
                         `;
                     },
-                })}></${PdfVir}>
+                })}
+                    ${onDomCreated((element) => {
+                        state.editViewer.current = assertWrap.instanceOf(element, PdfVir);
+                    })}
+                ></${PdfVir}>
             `;
         }
 

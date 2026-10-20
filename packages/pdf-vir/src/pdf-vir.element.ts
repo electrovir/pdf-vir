@@ -119,6 +119,11 @@ export type PdfVirInputs = {
      * enough away is unmounted along with its overlay.
      */
     renderPageOverlay: (params: Readonly<PageOverlayParams>) => HtmlInterpolation;
+    /**
+     * Where to scroll once the document loads, such as a {@link readPdfScrollPosition} read from
+     * another viewer of the same document. Only read when the element is added to the DOM.
+     */
+    initialScrollPosition: Readonly<PdfScrollPosition>;
     stylePassthrough: PartialWithUndefined<Record<PdfVirElements, CSSResult>>;
     attributePassthrough: PartialWithUndefined<Record<PdfVirElements, AttributeValues>>;
 }>;
@@ -252,6 +257,24 @@ export type PdfLoadEventDetail = {
     pdfDocument: PdfDocument;
     pdfSource: PdfSource;
 };
+
+/**
+ * A spot in the document that holds across zoom levels and viewer sizes. Read one with
+ * {@link readPdfScrollPosition}.
+ *
+ * @category Internal
+ */
+export type PdfScrollPosition = {
+    pageNumber: number;
+} & PartialWithUndefined<{
+    /**
+     * How far down the page the top of the view sits, as a fraction of the page's height. Goes past
+     * 1 while the view's top is in the gap below the page.
+     *
+     * @default 0
+     */
+    pageOffset: number;
+}>;
 
 /**
  * How a {@link scrollPdfToPage} request ended.
@@ -1142,7 +1165,9 @@ export const PdfVir = defineElement<PdfVirInputs>()({
             /** Holders for scroll-to-page requests, driven by {@link scrollPdfToPage}. */
             scrollRequests: {
                 /** Runs a request. Assigned in `init`, cleared in `cleanup`. */
-                scroll: undefined as undefined | ((pageNumber: number) => Promise<PdfScrollResult>),
+                scroll: undefined as
+                    | undefined
+                    | ((position: Readonly<PdfScrollPosition>) => Promise<PdfScrollResult>),
                 /**
                  * A request that arrived before the document had pages to scroll to, held until it
                  * does. Only the newest is kept.
@@ -1150,7 +1175,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
                 pending: undefined as
                     | undefined
                     | {
-                          pageNumber: number;
+                          position: Readonly<PdfScrollPosition>;
                           deferred: DeferredPromise<PdfScrollResult>;
                       },
             },
@@ -1202,7 +1227,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
             }),
         };
     },
-    init({host, state, updateState}) {
+    init({host, inputs, state, updateState, dispatch, events}) {
         /**
          * Mutable ref tracked in `init`'s closure so updates on every mousemove don't trigger a
          * re-render. The debounce callback reads `pointerNearRef.value` to decide whether to skip
@@ -1446,10 +1471,10 @@ export const PdfVir = defineElement<PdfVirInputs>()({
         state.applyZoom.current = applyZoom;
 
         /**
-         * Puts the given page at the top of the view, if the document knows where that is yet.
+         * Puts the given position at the top of the view, if the document knows where that is yet.
          * Returns whether it did. Throws for a page this document doesn't have.
          */
-        function scrollToPage(pageNumber: number): boolean {
+        function scrollToPage({pageNumber, pageOffset}: Readonly<PdfScrollPosition>): boolean {
             const pageSizes = state.pageSizes.current;
             const scrollContainer = host.shadowRoot.querySelector('.scroll-container');
             if (
@@ -1464,15 +1489,15 @@ export const PdfVir = defineElement<PdfVirInputs>()({
                 );
             }
 
-            const pageTop = assertWrap.isDefined(
-                computePageLayout({
-                    pageSizes,
-                    pageWidth: state.scrollMetrics.current.contentWidth * state.zoomScale,
-                    gap: pageGapPx,
-                }).tops[pageNumber - 1],
-            );
+            const layout = computePageLayout({
+                pageSizes,
+                pageWidth: state.scrollMetrics.current.contentWidth * state.zoomScale,
+                gap: pageGapPx,
+            });
+            const pageTop = assertWrap.isDefined(layout.tops[pageNumber - 1]);
+            const pageHeight = assertWrap.isDefined(layout.heights[pageNumber - 1]);
             /* Page offsets start at the first page, which sits one padding in. */
-            scrollContainer.scrollTop = pageTop + scrollPaddingPx;
+            scrollContainer.scrollTop = pageTop + (pageOffset ?? 0) * pageHeight + scrollPaddingPx;
             /* The scroll event covers this, except when the position didn't actually change. */
             state.refreshPageWindow.current?.();
             return true;
@@ -1490,7 +1515,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
             /* Cleared first: the scroll below refreshes the window, which lands back here. */
             state.scrollRequests.pending = undefined;
             try {
-                if (scrollToPage(pending.pageNumber)) {
+                if (scrollToPage(pending.position)) {
                     pending.deferred.resolve(PdfScrollResult.Scrolled);
                 } else {
                     state.scrollRequests.pending = pending;
@@ -1504,31 +1529,41 @@ export const PdfVir = defineElement<PdfVirInputs>()({
          * A second pass at the same page. The first pass mounts pages, which re-renders and moves
          * the layout it was aimed at, so it can land short.
          */
-        async function settleScrollToPage(pageNumber: number) {
+        async function settleScrollToPage(position: Readonly<PdfScrollPosition>) {
             await host.updateComplete;
-            scrollToPage(pageNumber);
+            scrollToPage(position);
             await host.updateComplete;
             return PdfScrollResult.Scrolled;
         }
 
-        state.scrollRequests.scroll = async (pageNumber) => {
-            if (scrollToPage(pageNumber)) {
-                return await settleScrollToPage(pageNumber);
+        state.scrollRequests.scroll = async (position) => {
+            if (scrollToPage(position)) {
+                return await settleScrollToPage(position);
             }
 
             const superseded = state.scrollRequests.pending;
             const deferred = new DeferredPromise<PdfScrollResult>();
             state.scrollRequests.pending = {
-                pageNumber,
+                position,
                 deferred,
             };
             superseded?.deferred.resolve(PdfScrollResult.Superseded);
 
             const result = await deferred.promise;
             return result === PdfScrollResult.Scrolled
-                ? await settleScrollToPage(pageNumber)
+                ? await settleScrollToPage(position)
                 : result;
         };
+
+        if (inputs.initialScrollPosition) {
+            state.scrollRequests.scroll(inputs.initialScrollPosition).catch((error: unknown) => {
+                dispatch(
+                    new events.pdfError({
+                        detail: ensureError(error),
+                    }),
+                );
+            });
+        }
 
         const abortController = new AbortController();
         state.hostListeners.current = abortController;
@@ -2186,10 +2221,12 @@ export const PdfVir = defineElement<PdfVirInputs>()({
 export async function scrollPdfToPage({
     element,
     pageNumber,
-}: Readonly<{
-    element: (typeof PdfVir)['InstanceType'];
-    pageNumber: number;
-}>) {
+    pageOffset,
+}: Readonly<
+    {
+        element: (typeof PdfVir)['InstanceType'];
+    } & PdfScrollPosition
+>) {
     if (!Number.isInteger(pageNumber) || pageNumber < 1) {
         throw new Error(`Cannot scroll to page ${pageNumber}: page numbers start at 1.`);
     }
@@ -2201,5 +2238,44 @@ export async function scrollPdfToPage({
         );
     }
 
-    return await scroll(pageNumber);
+    return await scroll({
+        pageNumber,
+        pageOffset,
+    });
+}
+
+/**
+ * Reads where a {@link PdfVir} element is scrolled to, to hand to {@link scrollPdfToPage} or another
+ * element's `initialScrollPosition`. Returns `undefined` before the document has loaded and been
+ * laid out.
+ *
+ * @category Main
+ */
+export function readPdfScrollPosition({
+    element,
+}: Readonly<{
+    element: (typeof PdfVir)['InstanceType'];
+}>) {
+    const pageSizes = element.instanceState.pageSizes.current;
+    const scrollMetrics = element.instanceState.scrollMetrics.current;
+    if (!pageSizes?.length || !scrollMetrics.contentWidth) {
+        return undefined;
+    }
+
+    const layout = computePageLayout({
+        pageSizes,
+        pageWidth: scrollMetrics.contentWidth * element.instanceState.zoomScale,
+        gap: pageGapPx,
+    });
+    const pageIndex = Math.max(
+        0,
+        layout.tops.findLastIndex((top) => top <= scrollMetrics.scrollTop),
+    );
+
+    return {
+        pageNumber: pageIndex + 1,
+        pageOffset:
+            (scrollMetrics.scrollTop - assertWrap.isDefined(layout.tops[pageIndex])) /
+            assertWrap.isDefined(layout.heights[pageIndex]),
+    };
 }
