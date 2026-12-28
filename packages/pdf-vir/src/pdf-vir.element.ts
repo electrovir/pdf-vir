@@ -38,6 +38,7 @@ import {
 } from './page-layout.js';
 import {loadPdfDocument, type PdfDocument} from './pdf-document.js';
 import {type PdfSource, toPdfSourceKey} from './pdf-source.js';
+import {pdfVirScrollContainerClass} from './pdf-vir-scroll-container.js';
 import {
     computeDeviceMaxPixelsPerPage,
     computeMaxRenderScale,
@@ -256,6 +257,19 @@ export type PdfLoadEventDetail = {
     pageCount: number;
     pdfDocument: PdfDocument;
     pdfSource: PdfSource;
+};
+
+/**
+ * Event detail for the `pagesSeen` event of {@link PdfVir} and `PdfVirFormFiller`.
+ *
+ * @category Internal
+ */
+export type PdfPagesSeenEventDetail = {
+    /** Every page seen so far, in page order. The first page is 1. */
+    seenPageNumbers: ReadonlyArray<number>;
+    /** The total pages in the document. */
+    pageCount: number;
+    isEveryPageSeen: boolean;
 };
 
 /**
@@ -808,7 +822,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
                 overflow: hidden;
             }
 
-            .scroll-container {
+            .${unsafeCSS(pdfVirScrollContainerClass)} {
                 box-sizing: border-box;
                 width: 100%;
                 height: 100%;
@@ -869,6 +883,14 @@ export const PdfVir = defineElement<PdfVirInputs>()({
             .page-overlay {
                 position: absolute;
                 inset: 0;
+            }
+
+            .page-end {
+                position: absolute;
+                bottom: 0;
+                width: 100%;
+                height: 1px;
+                pointer-events: none;
             }
 
             canvas {
@@ -1017,6 +1039,16 @@ export const PdfVir = defineElement<PdfVirInputs>()({
         >(),
         pdfLoad: defineElementEvent<PdfLoadEventDetail>(),
         pdfError: defineElementEvent<Error>(),
+        /**
+         * Fires each time the user reaches the end of a page they hadn't reached the end of before,
+         * so a consumer can require reading a whole document before accepting it. Starts over when
+         * `pdfSource` changes.
+         *
+         * Only pages that were actually on screen count, so a page below the edge of the window
+         * doesn't even when the viewer itself is tall enough to show it. Jumping past a page, as
+         * {@link scrollPdfToPage} can, doesn't count either.
+         */
+        pagesSeen: defineElementEvent<PdfPagesSeenEventDetail>(),
     },
     state({events, dispatch}) {
         /**
@@ -1064,6 +1096,18 @@ export const PdfVir = defineElement<PdfVirInputs>()({
                 current: undefined as undefined | DeferredPromise,
             },
             lastSourceKey: undefined as undefined | string,
+            /** Every page of the current document that has had its bottom edge on screen. */
+            seenPageNumbers: {
+                current: [] as ReadonlyArray<number>,
+            },
+            /**
+             * Watches the marker at the bottom of each mounted page. Unlike `pageObserver`, its
+             * root is the browser's viewport, so it also catches the viewer itself being out of
+             * view.
+             */
+            pageEndObserver: {
+                current: undefined as undefined | IntersectionObserver,
+            },
             /**
              * One entry per page canvas currently in the DOM, keyed by that canvas so the shared
              * intersection observer can find a page's state from the entry it's handed.
@@ -1305,7 +1349,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
             }
 
             const pageSizes = state.pageSizes.current;
-            const scrollContainer = host.shadowRoot.querySelector('.scroll-container');
+            const scrollContainer = host.shadowRoot.querySelector(`.${pdfVirScrollContainerClass}`);
             if (!pageSizes || !(scrollContainer instanceof HTMLElement)) {
                 return;
             }
@@ -1379,6 +1423,38 @@ export const PdfVir = defineElement<PdfVirInputs>()({
             flushPendingScroll();
         };
 
+        state.pageEndObserver.current = new IntersectionObserver((observerEntries) => {
+            const pageSizes = state.pageSizes.current;
+            const newPageNumbers = observerEntries
+                .filter((observerEntry) => {
+                    /* An entry can arrive after its document was replaced. */
+                    return observerEntry.isIntersecting && observerEntry.target.isConnected;
+                })
+                .map((observerEntry) => {
+                    return Number(
+                        assertWrap.instanceOf(observerEntry.target, HTMLElement).dataset.pageNumber,
+                    );
+                })
+                .filter((pageNumber) => !state.seenPageNumbers.current.includes(pageNumber));
+            if (!pageSizes || !newPageNumbers.length) {
+                return;
+            }
+
+            state.seenPageNumbers.current = [
+                ...state.seenPageNumbers.current,
+                ...newPageNumbers,
+            ].toSorted((first, second) => first - second);
+            dispatch(
+                new events.pagesSeen({
+                    detail: {
+                        seenPageNumbers: state.seenPageNumbers.current,
+                        pageCount: pageSizes.length,
+                        isEveryPageSeen: state.seenPageNumbers.current.length === pageSizes.length,
+                    },
+                }),
+            );
+        });
+
         function applyZoom({
             scale,
             focalX,
@@ -1392,7 +1468,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
                 min: zoomMin,
                 max: zoomMax,
             });
-            const scrollContainer = host.shadowRoot.querySelector('.scroll-container');
+            const scrollContainer = host.shadowRoot.querySelector(`.${pdfVirScrollContainerClass}`);
             if (
                 !(scrollContainer instanceof HTMLElement) ||
                 Math.abs(newScale - previousScale) < epsilon
@@ -1476,7 +1552,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
          */
         function scrollToPage({pageNumber, pageOffset}: Readonly<PdfScrollPosition>): boolean {
             const pageSizes = state.pageSizes.current;
-            const scrollContainer = host.shadowRoot.querySelector('.scroll-container');
+            const scrollContainer = host.shadowRoot.querySelector(`.${pdfVirScrollContainerClass}`);
             if (
                 !pageSizes ||
                 !(scrollContainer instanceof HTMLElement) ||
@@ -1621,6 +1697,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
             pageEntry.renderDebounce.callback = undefined;
         });
         state.pageEntries.clear();
+        state.pageEndObserver.current?.disconnect();
         state.scrollWatchers.listeners?.abort();
         state.scrollWatchers.resizeObserver?.disconnect();
         if (state.scrollWatchers.pendingFrame != undefined) {
@@ -1677,9 +1754,15 @@ export const PdfVir = defineElement<PdfVirInputs>()({
             state.pageSizes.current = undefined;
             state.renderedContentWidth.current = undefined;
             state.lastPagePromise.current = undefined;
-            /* A queued page number refers to the document being replaced. */
-            state.scrollRequests.pending?.deferred.resolve(PdfScrollResult.Dropped);
-            state.scrollRequests.pending = undefined;
+            state.seenPageNumbers.current = [];
+            /*
+             * A queued page number refers to the document being replaced. The first render replaces
+             * nothing, and what's queued by then is `initialScrollPosition`.
+             */
+            if (state.lastSourceKey != undefined) {
+                state.scrollRequests.pending?.deferred.resolve(PdfScrollResult.Dropped);
+                state.scrollRequests.pending = undefined;
+            }
             updateState({
                 lastSourceKey: sourceKey,
                 /*
@@ -1783,7 +1866,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
         if (!settled) {
             return html`
                 ${toolbar}
-                <div class="scroll-container">
+                <div class=${pdfVirScrollContainerClass}>
                     <div
                         class="loader"
                         ${attributes(inputs.attributePassthrough?.loader)}
@@ -1798,7 +1881,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
         } else if (settled instanceof Error) {
             return html`
                 ${toolbar}
-                <div class="scroll-container">
+                <div class=${pdfVirScrollContainerClass}>
                     <div
                         class="error"
                         ${attributes(inputs.attributePassthrough?.error)}
@@ -1846,7 +1929,7 @@ export const PdfVir = defineElement<PdfVirInputs>()({
         return html`
             ${toolbar}
             <div
-                class="scroll-container"
+                class=${pdfVirScrollContainerClass}
                 ${onDomCreated((scrollContainer) => {
                     assert.instanceOf(scrollContainer, HTMLElement);
                     watchPageVisibility({
@@ -2171,6 +2254,13 @@ export const PdfVir = defineElement<PdfVirInputs>()({
                                         state.pageObserver.current?.observe(canvas);
                                     })}
                                 ></canvas>
+                                <div
+                                    class="page-end"
+                                    data-page-number=${index + 1}
+                                    ${onDomCreated((element) => {
+                                        state.pageEndObserver.current?.observe(element);
+                                    })}
+                                ></div>
                                 ${inputs.renderPageOverlay
                                     ? html`
                                           <div
