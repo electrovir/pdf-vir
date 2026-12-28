@@ -2,6 +2,7 @@ import {assertWrap} from '@augment-vir/assert';
 import {
     mapObjectValues,
     mergeDefinedProperties,
+    randomString,
     type PartialWithUndefined,
 } from '@augment-vir/common';
 import {
@@ -9,21 +10,25 @@ import {
     defineElement,
     defineElementEvent,
     html,
+    keyed,
     listen,
     nothing,
-    onDomCreated,
+    onDomRendered,
+    type HtmlInterpolation,
 } from 'element-vir';
 import {
     noUserSelect,
-    ViraButton,
+    PopoverTrigger,
+    tooltip,
     ViraCheckbox,
-    ViraColorVariant,
     ViraDropdown,
-    ViraEmphasis,
     ViraIcon,
+    ViraInput,
+    ViraInputType,
     viraShadows,
     viraTheme,
 } from 'vira';
+import {deleteButtonStyles, renderDeleteButton} from './delete-button.js';
 import {pdfVirIcons} from './icons.js';
 import {
     getPdfFormAssigneeColor,
@@ -31,12 +36,15 @@ import {
     type PdfFormAssignee,
 } from './pdf-form-assignee.js';
 import {pdfFormCssVars} from './pdf-form-css-vars.js';
+import {getPdfFormFieldGroupLabel} from './pdf-form-field-group-settings.js';
+import {PdfFormFieldSelection} from './pdf-form-field-selection.js';
 import {
     movePdfFormFieldBox,
     pdfFormFieldConfig,
     resizePdfFormFieldBox,
     type PdfFormField,
     type PdfFormFieldBox,
+    type PdfFormFieldGroup,
 } from './pdf-form-field.js';
 
 /**
@@ -47,24 +55,6 @@ import {
 export enum PdfFormFieldGesture {
     Move = 'move',
     Resize = 'resize',
-}
-
-/**
- * How a press on a {@link PdfVirFormField} changes which fields are selected, as the detail of its
- * `fieldSelect` event.
- *
- * @category Internal
- */
-export enum PdfFormFieldSelection {
-    /** Select only this field. */
-    Only = 'only',
-    /**
-     * Keep the current selection if it includes this field, so that a drag moves all of it, and
-     * otherwise select only this field. Either way this field gets the selection's controls.
-     */
-    Grab = 'grab',
-    /** Add this field to the selection, or remove it if it is already selected. */
-    Toggle = 'toggle',
 }
 
 /** The smallest a field can be resized to, in CSS pixels at the current zoom. */
@@ -78,6 +68,10 @@ const toolbarFlipThreshold = 0.05;
 
 /** `ViraDropdown` option values must be strings, so this stands in for an unset `assigneeId`. */
 const everyoneOptionValue = '';
+/** Stands in for an unset `groupId`, like {@link everyoneOptionValue}. */
+const noGroupOptionValue = '';
+/** The hyphen keeps this from colliding with a `groupId`, since `randomString()` never makes one. */
+const newGroupOptionValue = 'new-group';
 
 /**
  * Every piece of text {@link PdfVirFormField} renders.
@@ -87,18 +81,39 @@ const everyoneOptionValue = '';
 export type PdfVirFormFieldI18n = typeof defaultPdfVirFormFieldI18n;
 
 /**
- * The text {@link PdfVirFormField} renders when its `text` input leaves an entry out.
+ * The text {@link PdfVirFormField} renders when its `i18n` input leaves an entry out.
  *
  * @category Internal
  */
 export const defaultPdfVirFormFieldI18n = {
     required: 'Required?',
+    /**
+     * The group dropdown option for a checkbox or circle that isn't in a group of radio-button-like
+     * fields.
+     */
+    noGroup: 'No group',
+    /** The group dropdown option that puts the selected fields in a group of their own. */
+    newGroup: 'New group',
+    /** Shown in the group dropdown while the selected fields are in different groups. */
+    groupPlaceholder: 'Group',
+    /** Name of a group that hasn't been named, by the order its first field was placed in. */
+    groupLabel(groupNumber: number) {
+        return `Group ${groupNumber}`;
+    },
+    /** Labels the input for how many fields in a group can be checked at once. */
+    groupMaxChecked: 'Max checked',
     delete: 'Delete',
-    /** Shown in the assignee dropdown of a field whose assignee is not in the `assignees` list. */
+    /**
+     * Shown in the assignee dropdown while the selected fields have different assignees, or one
+     * that is not in the `assignees` list.
+     */
     assigneePlaceholder: 'Assignee',
     /** The assignee option for a field assigned to no one, which anyone can fill. */
     everyone: 'Everyone',
-    /** The name each palette block is drawn with, and the title of each placed field. */
+    /**
+     * The name of each field type: drawn on its palette block, and standing in for the name of a
+     * field that has none.
+     */
     fieldTypeLabels: mapObjectValues(pdfFormFieldConfig, (type, config) => {
         return config.label;
     }),
@@ -109,7 +124,7 @@ export const defaultPdfVirFormFieldI18n = {
  * directly inside a positioned layer that exactly covers the page, since it positions itself and
  * measures drags against its parent element.
  *
- * Controlled: dragging, resizing, and toggling "Required?" only emit `fieldChange`. Nothing moves
+ * Controlled: dragging, resizing, and the toolbar's controls only emit events. Nothing changes
  * until the new field is passed back in.
  *
  * @category Internal
@@ -125,6 +140,12 @@ export const PdfVirFormField = defineElement<
          */
         showControls: boolean;
         /**
+         * Every selected field, this one included, which the toolbar's controls change together. A
+         * control shows a setting the fields don't share as unset. Omit when only this field is
+         * selected.
+         */
+        selectedFields: ReadonlyArray<Readonly<PdfFormField>>;
+        /**
          * The box around every selected field on this field's page, when several fields are
          * selected. The toolbar is placed against it instead of against this field.
          */
@@ -134,6 +155,10 @@ export const PdfVirFormField = defineElement<
          * leave empty to draw every field in the default colors with no dropdown.
          */
         assignees: ReadonlyArray<Readonly<PdfFormAssignee>>;
+        /** Every group in the form, from `getPdfFormFieldGroups`, for the group dropdown. */
+        groups: ReadonlyArray<Readonly<PdfFormFieldGroup>>;
+        /** The consumer's own controls, added to the toolbar before the delete button. */
+        customControls: HtmlInterpolation;
         i18n: Readonly<PartialWithUndefined<PdfVirFormFieldI18n>>;
     }>
 >()({
@@ -144,6 +169,9 @@ export const PdfVirFormField = defineElement<
         },
         'pdf-vir-form-field-required'({inputs}) {
             return inputs.field.isRequired;
+        },
+        'pdf-vir-form-field-grouped'({inputs}) {
+            return !!inputs.field.groupId && pdfFormFieldConfig[inputs.field.type].canGroup;
         },
         'pdf-vir-form-field-alt-pressed'({state}) {
             return state.isAltPressed;
@@ -184,8 +212,11 @@ export const PdfVirFormField = defineElement<
             }
 
             ${hostClasses['pdf-vir-form-field-required'].selector} {
-                border-style: dashed;
                 border-color: ${pdfFormCssVars['pdf-vir-red-accent-color'].value};
+            }
+
+            ${hostClasses['pdf-vir-form-field-grouped'].selector} {
+                border-style: dashed;
             }
 
             ${hostClasses['pdf-vir-form-field-alt-pressed'].selector} {
@@ -196,8 +227,11 @@ export const PdfVirFormField = defineElement<
                 display: flex;
                 justify-content: center;
                 align-items: center;
+                gap: 4px;
+                box-sizing: border-box;
                 width: 100%;
                 height: 100%;
+                padding: 0 4px;
                 anchor-name: --pdf-vir-form-field;
                 /* The selected border already marks the focused field. */
                 outline: none;
@@ -206,6 +240,7 @@ export const PdfVirFormField = defineElement<
             .icon-wrapper {
                 position: relative;
                 display: flex;
+                flex-shrink: 0;
                 height: min(24px, 80%);
                 aspect-ratio: 1;
             }
@@ -213,6 +248,14 @@ export const PdfVirFormField = defineElement<
             .icon-wrapper ${ViraIcon} {
                 width: 100%;
                 height: 100%;
+            }
+
+            .field-name {
+                min-width: 0;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+                font-size: 12px;
             }
 
             .required-marker {
@@ -233,21 +276,33 @@ export const PdfVirFormField = defineElement<
                 position: fixed;
                 position-anchor: --pdf-vir-form-field;
                 position-area: top span-right;
+                /*
+                 * The browser moves a toolbar without room back over its field, so give it the
+                 * other sides to pick from. The widest comes first because the toolbar wraps into a
+                 * tall column instead of running out of width.
+                 */
+                position-try:
+                    most-width flip-block,
+                    flip-inline,
+                    flip-block flip-inline;
                 /* Undo the popover UA styles that would center it in the viewport. */
                 inset: auto;
                 margin: 0 0 6px;
                 display: flex;
+                flex-wrap: wrap;
                 align-items: center;
-                gap: 12px;
-                padding: 4px 8px;
+                gap: 8px 12px;
+                /* Room for the focus outline Vira draws outside its inputs. */
+                padding: 8px;
                 box-sizing: border-box;
+                /* Popovers default to overflow: auto, which scrolls instead of growing. */
+                overflow: visible;
                 background-color: ${viraTheme.colors['theme-default'].background.value};
                 color: ${viraTheme.colors['theme-default'].foreground.value};
                 border: 1px solid
                     ${viraTheme.colors['vira-grey-behind-bg-decoration'].background.value};
                 border-radius: 6px;
                 ${viraShadows.menuShadow}
-                white-space: nowrap;
                 cursor: default;
                 font-size: 14px;
 
@@ -265,6 +320,16 @@ export const PdfVirFormField = defineElement<
                         margin: 10px 0 0;
                     }
                 }
+            }
+
+            .toolbar > * {
+                white-space: nowrap;
+            }
+
+            ${deleteButtonStyles}
+
+            .group-max-checked {
+                width: 140px;
             }
 
             .selection-anchor {
@@ -287,7 +352,15 @@ export const PdfVirFormField = defineElement<
         `;
     },
     events: {
+        /** This field was moved or resized. */
         fieldChange: defineElementEvent<PdfFormField>(),
+        /**
+         * The toolbar changed a setting. The detail is each selected field that has the setting,
+         * with its new value.
+         */
+        settingsChange: defineElementEvent<PdfFormField[]>(),
+        /** A group was picked for the selected fields. `undefined` takes them out of any group. */
+        groupIdChange: defineElementEvent<PdfFormField['groupId']>(),
         fieldSelect: defineElementEvent<PdfFormFieldSelection>(),
         /** Delete or Backspace was pressed on the field, or its toolbar's delete button was clicked. */
         fieldDelete: defineElementEvent<void>(),
@@ -301,6 +374,12 @@ export const PdfVirFormField = defineElement<
         return {
             /** Shows that an Alt (Option) drag duplicates the field. */
             isAltPressed: false,
+            /**
+             * Bumped to rebuild the "Max checked" input, which is the only way to put back the
+             * group's limit after it is cleared: `ViraInput` doesn't rewrite its text when its
+             * `value` input is unchanged.
+             */
+            maxCheckedInputKey: 0,
             keyListeners: {
                 current: undefined as undefined | AbortController,
             },
@@ -356,6 +435,44 @@ export const PdfVirFormField = defineElement<
     render({inputs, state, host, updateState, dispatch, events}) {
         const i18n = mergeDefinedProperties(defaultPdfVirFormFieldI18n, inputs.i18n);
         const resolvedAssigneeColors = resolvePdfFormAssigneeColors(inputs.assignees || []);
+        const fieldLabel = inputs.field.name || i18n.fieldTypeLabels[inputs.field.type];
+        const selectedFields = inputs.selectedFields || [inputs.field];
+        const fieldsThatCanGroup = selectedFields.filter((field) => {
+            return pdfFormFieldConfig[field.type].canGroup;
+        });
+        const isAssigneeShared = selectedFields.every((field) => {
+            return (
+                (field.assigneeId || everyoneOptionValue) ===
+                (inputs.field.assigneeId || everyoneOptionValue)
+            );
+        });
+        const sharedGroupId = fieldsThatCanGroup.every((field) => {
+            return (field.groupId || undefined) === (fieldsThatCanGroup[0]?.groupId || undefined);
+        })
+            ? fieldsThatCanGroup[0]?.groupId || noGroupOptionValue
+            : undefined;
+        const sharedGroup = sharedGroupId
+            ? inputs.groups?.find((group) => group.id === sharedGroupId)
+            : undefined;
+        const isToolbarBelow = (inputs.selectionBox || inputs.field).y < toolbarFlipThreshold;
+
+        function emitSettings(
+            fields: ReadonlyArray<Readonly<PdfFormField>>,
+            settings: Readonly<
+                Partial<Pick<PdfFormField, 'assigneeId' | 'isRequired' | 'groupMaxChecked'>>
+            >,
+        ) {
+            dispatch(
+                new events.settingsChange({
+                    detail: fields.map((field) => {
+                        return {
+                            ...field,
+                            ...settings,
+                        };
+                    }),
+                }),
+            );
+        }
 
         function startGesture(type: PdfFormFieldGesture, event: PointerEvent) {
             if (event.button !== 0) {
@@ -507,7 +624,12 @@ export const PdfVirFormField = defineElement<
         return html`
             <div
                 class="field"
+                role="group"
+                aria-label=${fieldLabel}
                 tabindex="0"
+                ${tooltip(fieldLabel, {
+                    trigger: inputs.isSelected ? false : PopoverTrigger.Hover,
+                })}
                 ${listen('focus', () => {
                     if (!inputs.isSelected && !state.gesture.current) {
                         dispatch(
@@ -545,7 +667,7 @@ export const PdfVirFormField = defineElement<
                 ${listen('pointerup', endGesture)}
                 ${listen('pointercancel', endGesture)}
             >
-                <div class="icon-wrapper" title=${i18n.fieldTypeLabels[inputs.field.type]}>
+                <div class="icon-wrapper">
                     <${ViraIcon.assign({
                         icon: pdfFormFieldConfig[inputs.field.type].icon,
                         fitContainer: true,
@@ -556,35 +678,31 @@ export const PdfVirFormField = defineElement<
                           `
                         : nothing}
                 </div>
+                ${inputs.field.name
+                    ? html`
+                          <span class="field-name">${inputs.field.name}</span>
+                      `
+                    : nothing}
                 ${inputs.isSelected && inputs.showControls
                     ? html`
                           <div
-                              class="toolbar ${(inputs.selectionBox || inputs.field).y <
-                              toolbarFlipThreshold
-                                  ? 'below'
-                                  : ''} ${inputs.selectionBox ? 'on-selection' : ''}"
+                              class="toolbar ${isToolbarBelow ? 'below' : ''} ${inputs.selectionBox
+                                  ? 'on-selection'
+                                  : ''}"
                               popover="manual"
-                              ${onDomCreated((element) => {
-                                  assertWrap.instanceOf(element, HTMLElement).showPopover();
+                              ${onDomRendered((element) => {
+                                  /*
+                                   * Reordering the fields moves this element, which closes its
+                                   * popover. A quick reselect removes the toolbar before this runs.
+                                   */
+                                  if (element.isConnected && !element.matches(':popover-open')) {
+                                      assertWrap.instanceOf(element, HTMLElement).showPopover();
+                                  }
                               })}
                               ${listen('pointerdown', (event) => {
                                   event.stopPropagation();
                               })}
                           >
-                              <${ViraButton.assign({
-                                  icon: pdfVirIcons.trash,
-                                  buttonEmphasis: ViraEmphasis.Subtle,
-                                  color: ViraColorVariant.Danger,
-                              })}
-                                  title=${i18n.delete}
-                                  ${listen('click', () => {
-                                      dispatch(
-                                          new events.fieldDelete({
-                                              detail: undefined,
-                                          }),
-                                      );
-                                  })}
-                              ></${ViraButton}>
                               ${inputs.assignees?.length
                                   ? html`
                                         <${ViraDropdown.assign({
@@ -617,21 +735,81 @@ export const PdfVirFormField = defineElement<
                                                     };
                                                 }),
                                             ],
-                                            selected: [
-                                                inputs.field.assigneeId || everyoneOptionValue,
-                                            ],
+                                            selected: isAssigneeShared
+                                                ? [
+                                                      inputs.field.assigneeId ||
+                                                          everyoneOptionValue,
+                                                  ]
+                                                : [],
                                             placeholder: i18n.assigneePlaceholder,
                                         })}
                                             ${listen(
                                                 ViraDropdown.events.selectedValuesChange,
                                                 (event) => {
+                                                    emitSettings(selectedFields, {
+                                                        assigneeId: event.detail[0] || undefined,
+                                                    });
+                                                },
+                                            )}
+                                        ></${ViraDropdown}>
+                                    `
+                                  : nothing}
+                              <${ViraCheckbox.assign({
+                                  value: selectedFields.every((field) => field.isRequired),
+                                  label: i18n.required,
+                                  useHorizontalLabel: true,
+                              })}
+                                  ${listen(ViraCheckbox.events.valueChange, (event) => {
+                                      emitSettings(selectedFields, {
+                                          isRequired: event.detail,
+                                      });
+                                  })}
+                              ></${ViraCheckbox}>
+                              ${fieldsThatCanGroup.length
+                                  ? html`
+                                        <${ViraDropdown.assign({
+                                            options: [
+                                                {
+                                                    value: noGroupOptionValue,
+                                                    label: i18n.noGroup,
+                                                },
+                                                ...(inputs.groups || []).map((group) => {
+                                                    return {
+                                                        value: group.id,
+                                                        label: getPdfFormFieldGroupLabel({
+                                                            group,
+                                                            i18n,
+                                                        }),
+                                                    };
+                                                }),
+                                                {
+                                                    value: newGroupOptionValue,
+                                                    label: i18n.newGroup,
+                                                },
+                                            ],
+                                            selected:
+                                                sharedGroupId == undefined
+                                                    ? []
+                                                    : [
+                                                          sharedGroupId,
+                                                      ],
+                                            placeholder: i18n.groupPlaceholder,
+                                        })}
+                                            ${listen(
+                                                ViraDropdown.events.selectedValuesChange,
+                                                (event) => {
+                                                    const selectedValue = event.detail[0] || '';
+                                                    /* `ViraDropdown` emits even when its current option is picked again. */
+                                                    if (selectedValue === sharedGroupId) {
+                                                        return;
+                                                    }
                                                     dispatch(
-                                                        new events.fieldChange({
-                                                            detail: {
-                                                                ...inputs.field,
-                                                                assigneeId:
-                                                                    event.detail[0] || undefined,
-                                                            },
+                                                        new events.groupIdChange({
+                                                            detail:
+                                                                selectedValue ===
+                                                                newGroupOptionValue
+                                                                    ? randomString()
+                                                                    : selectedValue || undefined,
                                                         }),
                                                     );
                                                 },
@@ -639,22 +817,52 @@ export const PdfVirFormField = defineElement<
                                         ></${ViraDropdown}>
                                     `
                                   : nothing}
-                              <${ViraCheckbox.assign({
-                                  value: inputs.field.isRequired,
-                                  label: i18n.required,
-                                  useHorizontalLabel: true,
-                              })}
-                                  ${listen(ViraCheckbox.events.valueChange, (event) => {
+                              ${sharedGroup
+                                  ? keyed(
+                                        state.maxCheckedInputKey,
+                                        html`
+                                            <${ViraInput.assign({
+                                                type: ViraInputType.Number,
+                                                value: String(sharedGroup.maxChecked),
+                                                allowedInputs: /\d/,
+                                                suffix: i18n.groupMaxChecked,
+                                                attributePassthrough: {
+                                                    'aria-label': i18n.groupMaxChecked,
+                                                },
+                                            })}
+                                                class="group-max-checked"
+                                                ${listen(ViraInput.events.valueChange, (event) => {
+                                                    const groupMaxChecked = Number(event.detail);
+                                                    if (
+                                                        Number.isInteger(groupMaxChecked) &&
+                                                        groupMaxChecked >= 1
+                                                    ) {
+                                                        emitSettings(fieldsThatCanGroup, {
+                                                            groupMaxChecked,
+                                                        });
+                                                    }
+                                                })}
+                                                ${listen('focusout', () => {
+                                                    updateState({
+                                                        maxCheckedInputKey:
+                                                            state.maxCheckedInputKey + 1,
+                                                    });
+                                                })}
+                                            ></${ViraInput}>
+                                        `,
+                                    )
+                                  : nothing}
+                              ${inputs.customControls ?? nothing}
+                              ${renderDeleteButton({
+                                  label: i18n.delete,
+                                  onClick() {
                                       dispatch(
-                                          new events.fieldChange({
-                                              detail: {
-                                                  ...inputs.field,
-                                                  isRequired: event.detail,
-                                              },
+                                          new events.fieldDelete({
+                                              detail: undefined,
                                           }),
                                       );
-                                  })}
-                              ></${ViraCheckbox}>
+                                  },
+                              })}
                           </div>
                           ${inputs.selectionBox
                               ? html`

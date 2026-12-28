@@ -1,5 +1,10 @@
 import {assertWrap} from '@augment-vir/assert';
-import {mergeDefinedProperties, randomString, type PartialWithUndefined} from '@augment-vir/common';
+import {
+    createArray,
+    mergeDefinedProperties,
+    randomString,
+    type PartialWithUndefined,
+} from '@augment-vir/common';
 import {
     css,
     defineElement,
@@ -10,14 +15,8 @@ import {
     onDomCreated,
     repeat,
 } from 'element-vir';
-import {
-    ViraButton,
-    ViraColorVariant,
-    ViraEmphasis,
-    ViraInput,
-    viraTheme,
-    ViraThemeColorName,
-} from 'vira';
+import {tooltip, ViraButton, ViraEmphasis, ViraInput, viraTheme, ViraThemeColorName} from 'vira';
+import {deleteButtonStyles, renderDeleteButton} from './delete-button.js';
 import {pdfVirIcons} from './icons.js';
 import {
     getPdfFormAssigneeColorValues,
@@ -27,6 +26,11 @@ import {
     type PdfFormAssignee,
     type PdfFormAssigneeColor,
 } from './pdf-form-assignee.js';
+import {
+    listenForRowKeyPress,
+    renderRowActionButton,
+    rowActionButtonStyles,
+} from './row-action-button.js';
 
 /**
  * The text {@link PdfVirAssigneeList} renders when its `i18n` input leaves an entry out.
@@ -39,9 +43,12 @@ export const defaultPdfVirAssigneeListI18n = {
     /** The list entry that places fields assigned to no one, which anyone can fill. */
     everyone: 'Everyone',
     addAssignee: 'Add signer',
-    /** Name given to a newly added assignee, by its position in the list. */
-    newAssigneeLabel(position: number) {
-        return `Signer ${position}`;
+    /**
+     * Name given to a newly added assignee: its position in the list, or the next number that no
+     * assignee is already named with.
+     */
+    newAssigneeLabel(assigneeNumber: number) {
+        return `Signer ${assigneeNumber}`;
     },
     editAssignee: 'Edit signer',
     saveAssignee: 'Save signer',
@@ -65,9 +72,10 @@ export const defaultPdfVirAssigneeListI18n = {
 export type PdfVirAssigneeListI18n = typeof defaultPdfVirAssigneeListI18n;
 
 /**
- * The list of assignees in `PdfVirFormEditor`'s palette. Picks the active assignee, adds assignees,
- * and edits an assignee's name and color after its pencil button is clicked. The first entry,
- * "Everyone", picks no assignee.
+ * The list of assignees in `PdfVirFormEditor`'s palette. Picks the active assignee (by clicking a
+ * row or pressing Enter or Space on it), adds assignees, and edits an assignee's name and color
+ * after the pencil button shown on hover or focus is clicked. The first entry, "Everyone", picks no
+ * assignee.
  *
  * Controlled: changes only emit `assigneesChange` or `activeAssigneeChange`.
  *
@@ -84,15 +92,9 @@ export const PdfVirAssigneeList = defineElement<
     tagName: 'pdf-vir-assignee-list',
     styles: css`
         :host {
-            display: grid;
-            grid-template-columns: minmax(0, 1fr) auto;
-            align-items: center;
+            display: flex;
+            flex-direction: column;
             gap: 2px;
-        }
-
-        .heading,
-        .add-button {
-            grid-column: 1 / -1;
         }
 
         .heading {
@@ -101,18 +103,10 @@ export const PdfVirAssigneeList = defineElement<
         }
 
         .add-button {
-            justify-self: start;
-        }
-
-        .edit-button {
-            ${ViraButton.cssVars['vira-button-text-color'].name}: ${viraTheme.colors[
-                'vira-grey-foreground-placeholder'
-            ].foreground.value};
+            align-self: flex-start;
         }
 
         .assignee-row {
-            /* Keeps the row after "Everyone", which has no edit button, out of that empty column. */
-            grid-column: 1;
             display: flex;
             align-items: center;
             gap: 6px;
@@ -131,7 +125,15 @@ export const PdfVirAssigneeList = defineElement<
                 flex-grow: 1;
                 min-width: 0;
             }
+
+            &:focus-visible {
+                outline: 2px solid
+                    ${viraTheme.colors['vira-blue-foreground-non-body'].foreground.value};
+            }
         }
+
+        ${rowActionButtonStyles}
+        ${deleteButtonStyles}
 
         .assignee-swatch {
             flex-shrink: 0;
@@ -141,6 +143,7 @@ export const PdfVirAssigneeList = defineElement<
         }
 
         .assignee-name {
+            flex-grow: 1;
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
@@ -151,12 +154,17 @@ export const PdfVirAssigneeList = defineElement<
         }
 
         .color-options {
-            grid-column: 1;
             display: flex;
-            flex-wrap: wrap;
             align-items: center;
             gap: 4px;
+            justify-content: space-between;
             padding: 0 6px;
+        }
+
+        .color-swatches {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
         }
 
         .color-option {
@@ -202,12 +210,22 @@ export const PdfVirAssigneeList = defineElement<
             );
         }
 
-        function updateAssignee(changedAssignee: Readonly<PdfFormAssignee>) {
-            emitAssignees(
-                inputs.assignees.map((assignee) => {
-                    return assignee.id === changedAssignee.id ? changedAssignee : assignee;
-                }),
-            );
+        /**
+         * The assignees with the unsaved name filled in, unless it is blank. Every change starts
+         * from these so that each one emits once, with the name included.
+         */
+        function getNamedAssignees() {
+            return inputs.assignees.map((assignee) => {
+                const editedLabel =
+                    assignee.id === state.editing?.assigneeId ? state.editing.label.trim() : '';
+
+                return editedLabel
+                    ? {
+                          ...assignee,
+                          label: editedLabel,
+                      }
+                    : assignee;
+            });
         }
 
         function selectAssignee(assigneeId: string | undefined) {
@@ -218,31 +236,49 @@ export const PdfVirAssigneeList = defineElement<
             );
         }
 
-        /** Saves the unsaved name, unless it is blank, and closes the editor. */
-        function finishEditing() {
-            const editedAssignee = inputs.assignees.find((assignee) => {
-                return assignee.id === state.editing?.assigneeId;
+        function saveName() {
+            const namedAssignees = getNamedAssignees();
+            const isRenamed = namedAssignees.some((assignee, index) => {
+                return assignee.label !== inputs.assignees[index]?.label;
             });
-            const label = state.editing?.label.trim();
-
-            if (editedAssignee && label && label !== editedAssignee.label) {
-                updateAssignee({
-                    ...editedAssignee,
-                    label,
-                });
+            if (isRenamed) {
+                emitAssignees(namedAssignees);
             }
+        }
+
+        function finishEditing() {
+            saveName();
             updateState({
                 editing: undefined,
             });
         }
 
+        /** Picks like a click when Enter or Space is pressed on the row itself. */
+        function listenForRowKeys(assigneeId: string | undefined) {
+            return listenForRowKeyPress((event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    finishEditing();
+                    selectAssignee(assigneeId);
+                    return true;
+                } else {
+                    return false;
+                }
+            });
+        }
+
         function addAssignee() {
+            const namedAssignees = getNamedAssignees();
+            const labels = createArray(namedAssignees.length + 1, (index) => {
+                return i18n.newAssigneeLabel(namedAssignees.length + 1 + index);
+            });
             const newAssignee: PdfFormAssignee = {
                 id: randomString(),
-                label: i18n.newAssigneeLabel(inputs.assignees.length + 1),
-                color: pickNewPdfFormAssigneeColor(inputs.assignees),
+                label:
+                    labels.find((label) => {
+                        return !namedAssignees.some((assignee) => assignee.label === label);
+                    }) || i18n.newAssigneeLabel(namedAssignees.length + 1),
+                color: pickNewPdfFormAssigneeColor(namedAssignees),
             };
-            finishEditing();
             updateState({
                 editing: {
                     assigneeId: newAssignee.id,
@@ -250,7 +286,7 @@ export const PdfVirAssigneeList = defineElement<
                 },
             });
             emitAssignees([
-                ...inputs.assignees,
+                ...namedAssignees,
                 newAssignee,
             ]);
             selectAssignee(newAssignee.id);
@@ -262,44 +298,50 @@ export const PdfVirAssigneeList = defineElement<
         ) {
             return html`
                 <div class="color-options">
-                    ${pdfFormAssigneeColors.map((color) => {
-                        return html`
-                            <button
-                                class="color-option ${color === selectedColor ? 'selected' : ''}"
-                                title=${i18n.assigneeColorLabels[color]}
-                                aria-label=${i18n.assigneeColorLabels[color]}
-                                aria-pressed=${color === selectedColor}
-                                style=${css`
-                                    background-color: ${getPdfFormAssigneeColorValues(color)
-                                        .uiAccent};
-                                `}
-                                ${listen('click', () => {
-                                    updateAssignee({
-                                        ...assignee,
-                                        color,
-                                    });
-                                })}
-                            ></button>
-                        `;
+                    <div class="color-swatches">
+                        ${pdfFormAssigneeColors.map((color) => {
+                            return html`
+                                <button
+                                    class="color-option ${color === selectedColor
+                                        ? 'selected'
+                                        : ''}"
+                                    aria-label=${i18n.assigneeColorLabels[color]}
+                                    aria-pressed=${color === selectedColor}
+                                    ${tooltip(i18n.assigneeColorLabels[color])}
+                                    style=${css`
+                                        background-color: ${getPdfFormAssigneeColorValues(color)
+                                            .uiAccent};
+                                    `}
+                                    ${listen('click', () => {
+                                        emitAssignees(
+                                            getNamedAssignees().map((namedAssignee) => {
+                                                return namedAssignee.id === assignee.id
+                                                    ? {
+                                                          ...namedAssignee,
+                                                          color,
+                                                      }
+                                                    : namedAssignee;
+                                            }),
+                                        );
+                                    })}
+                                ></button>
+                            `;
+                        })}
+                    </div>
+                    ${renderDeleteButton({
+                        label: i18n.deleteAssignee,
+                        onClick() {
+                            updateState({
+                                editing: undefined,
+                            });
+                            emitAssignees(
+                                inputs.assignees.filter((existingAssignee) => {
+                                    return existingAssignee.id !== assignee.id;
+                                }),
+                            );
+                        },
                     })}
                 </div>
-                <${ViraButton.assign({
-                    icon: pdfVirIcons.trash,
-                    buttonEmphasis: ViraEmphasis.Subtle,
-                    color: ViraColorVariant.Danger,
-                })}
-                    title=${i18n.deleteAssignee}
-                    ${listen('click', () => {
-                        updateState({
-                            editing: undefined,
-                        });
-                        emitAssignees(
-                            inputs.assignees.filter((existingAssignee) => {
-                                return existingAssignee.id !== assignee.id;
-                            }),
-                        );
-                    })}
-                ></${ViraButton}>
             `;
         }
 
@@ -307,10 +349,12 @@ export const PdfVirAssigneeList = defineElement<
             <span class="heading">${i18n.assignTo}</span>
             <div
                 class="assignee-row ${inputs.activeAssigneeId == undefined ? 'active' : ''}"
+                tabindex="0"
                 ${listen('click', () => {
                     finishEditing();
                     selectAssignee(undefined);
                 })}
+                ${listenForRowKeys(undefined)}
             >
                 <span
                     class="assignee-swatch"
@@ -331,13 +375,18 @@ export const PdfVirAssigneeList = defineElement<
 
                     return html`
                         <div
-                            class="assignee-row ${assignee.id === inputs.activeAssigneeId &&
-                            editingLabel == undefined
+                            class="assignee-row has-row-action ${assignee.id ===
+                                inputs.activeAssigneeId && editingLabel == undefined
                                 ? 'active'
-                                : ''}"
+                                : ''} ${editingLabel == undefined ? '' : 'editing'}"
+                            tabindex="0"
                             ${listen('click', () => {
+                                if (editingLabel == undefined) {
+                                    finishEditing();
+                                }
                                 selectAssignee(assignee.id);
                             })}
+                            ${listenForRowKeys(assignee.id)}
                         >
                             <span
                                 class="assignee-swatch"
@@ -372,45 +421,51 @@ export const PdfVirAssigneeList = defineElement<
                                                   },
                                               });
                                           })}
+                                          ${listen('focusout', saveName)}
                                           ${listen('keydown', (event) => {
+                                              if (event.key !== 'Enter' && event.key !== 'Escape') {
+                                                  return;
+                                              }
+                                              /* Keeps the row from also reading the key as a pick. */
+                                              event.stopPropagation();
                                               if (event.key === 'Enter') {
                                                   finishEditing();
-                                              } else if (event.key === 'Escape') {
+                                              } else {
                                                   updateState({
                                                       editing: undefined,
                                                   });
                                               }
+                                              /* The input is about to be removed, which would drop focus to the page. */
+                                              assertWrap
+                                                  .instanceOf(event.currentTarget, HTMLElement)
+                                                  .closest<HTMLElement>('.assignee-row')
+                                                  ?.focus();
                                           })}
                                       ></${ViraInput}>
                                   `}
-                        </div>
-                        <${ViraButton.assign({
-                            icon: editingLabel == undefined ? pdfVirIcons.edit : pdfVirIcons.save,
-                            buttonEmphasis: ViraEmphasis.Subtle,
-                            color:
-                                editingLabel == undefined
-                                    ? ViraColorVariant.Neutral
-                                    : ViraColorVariant.Positive,
-                        })}
-                            class=${editingLabel == undefined ? 'edit-button' : ''}
-                            title=${editingLabel == undefined
-                                ? i18n.editAssignee
-                                : i18n.saveAssignee}
-                            ${listen('click', () => {
-                                if (editingLabel == undefined) {
+                            ${renderRowActionButton({
+                                icon:
+                                    editingLabel == undefined
+                                        ? pdfVirIcons.editSmall
+                                        : pdfVirIcons.saveSmall,
+                                label:
+                                    editingLabel == undefined
+                                        ? i18n.editAssignee
+                                        : i18n.saveAssignee,
+                                onClick() {
                                     finishEditing();
-                                    updateState({
-                                        editing: {
-                                            assigneeId: assignee.id,
-                                            label: assignee.label,
-                                        },
-                                    });
-                                    selectAssignee(assignee.id);
-                                } else {
-                                    finishEditing();
-                                }
+                                    if (editingLabel == undefined) {
+                                        updateState({
+                                            editing: {
+                                                assigneeId: assignee.id,
+                                                label: assignee.label,
+                                            },
+                                        });
+                                        selectAssignee(assignee.id);
+                                    }
+                                },
                             })}
-                        ></${ViraButton}>
+                        </div>
                         ${editingLabel == undefined ? nothing : renderEditOptions(assignee, color)}
                     `;
                 },

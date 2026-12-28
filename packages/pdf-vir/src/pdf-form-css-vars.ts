@@ -24,6 +24,8 @@ export const pdfFormCssVars = defineCssVars({
     'pdf-vir-page-background-color': viraColorPalette['vira-grey-100'].value,
     'pdf-vir-page-text-color': viraColorPalette['vira-grey-1000'].value,
     'pdf-vir-page-border-color': viraColorPalette['vira-grey-400'].value,
+    /** The box drawn around each group of checkboxes or circles in the form editor. */
+    'pdf-vir-group-color': viraColorPalette['vira-grey-650'].value,
     /**
      * Signature and initials text is drawn in this font. Use the same stack when stamping the text
      * into a PDF so it matches what the signer saw. Which font is actually used depends on what the

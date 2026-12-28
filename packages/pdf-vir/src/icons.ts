@@ -26,7 +26,7 @@ import {getPdfFormAssigneeColorValues, pdfFormAssigneeColors} from './pdf-form-a
 import type {PdfFormFieldType} from './pdf-form-field.js';
 
 /**
- * The hand-drawn loop that marks a circled {@link PdfFormFieldType.CircleOne} field, in a 100 by 100
+ * The hand-drawn loop that marks a circled {@link PdfFormFieldType.Circle} field, in a 100 by 100
  * `viewBox`. Draw it with `preserveAspectRatio="none"` and `vector-effect="non-scaling-stroke"` so
  * it stretches to any field shape without warping the pen width.
  *
@@ -36,23 +36,19 @@ export const circleMarkPath =
     'M 66 14 C 30 8, 5 22, 5 52 C 5 80, 36 95, 62 94 C 88 92, 96 70, 95 46 C 94 20, 72 4, 34 5';
 
 function createAssigneeDotIcon(color: CSSResult) {
-    return createSizedIcon(
-        createColoredIcon(LucideCircleSmallIcon, {
-            'vira-icon-fill-color': color,
-            'vira-icon-stroke-color': color,
-        }),
-        16,
-    );
+    return createColoredIcon(LucideCircleSmallIcon, {
+        'vira-icon-fill-color': color,
+        'vira-icon-stroke-color': color,
+    });
 }
 
 /**
- * Every icon pdf-vir renders. Lucide icons carry no size of their own, so the ones placed inside a
- * `ViraButton` are sized here or the button would draw them at its own default.
+ * Every icon pdf-vir renders.
  *
  * @category Internal
  */
 export const pdfVirIcons = {
-    add: createSizedIcon(LucidePlusIcon, 16),
+    add: LucidePlusIcon,
     assigneeDots: arrayToObject(
         pdfFormAssigneeColors,
         (color) => {
@@ -87,19 +83,19 @@ export const pdfVirIcons = {
             </svg>
         `,
     }),
-    edit: createSizedIcon(LucidePencilIcon, 16),
+    edit: LucidePencilIcon,
+    editSmall: createSizedIcon(LucidePencilIcon, 12),
     everyoneDot: createAssigneeDotIcon(
         viraTheme.colors['vira-grey-foreground-placeholder'].foreground.value,
     ),
     loader: LoaderAnimated24Icon,
-    preview: createSizedIcon(LucideEyeIcon, 16),
-    reset: createSizedIcon(LucideRotateCcwIcon, 16),
+    preview: LucideEyeIcon,
     resetZoom: LucideRotateCcwIcon,
-    save: createSizedIcon(LucideCheckIcon, 16),
+    saveSmall: createSizedIcon(LucideCheckIcon, 12),
     signature: LucideSignatureIcon,
     squareCheck: LucideSquareCheckIcon,
     textCursorInput: LucideTextCursorInputIcon,
-    trash: createSizedIcon(LucideTrashIcon, 16),
+    trash: LucideTrashIcon,
     zoomIn: LucideZoomInIcon,
     zoomOut: LucideZoomOutIcon,
 };

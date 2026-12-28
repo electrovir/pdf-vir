@@ -1,10 +1,13 @@
 import {assert} from '@augment-vir/assert';
 import {describe, it, itCases} from '@augment-vir/test';
-import {PdfFormFieldType, type PdfFormField} from './pdf-form-field.js';
+import {getPdfFormFieldGroups, PdfFormFieldType, type PdfFormField} from './pdf-form-field.js';
 import {
     areRequiredPdfFormFieldsFilled,
+    findOverfilledPdfFormFieldGroups,
     findUnfilledRequiredPdfFormFields,
     isPdfFormFieldFilled,
+    isPdfFormFieldGroupFilled,
+    setPdfFormFieldValue,
 } from './pdf-form-value.js';
 
 function createField(
@@ -13,6 +16,7 @@ function createField(
     return {
         pageNumber: 1,
         isRequired: true,
+        name: '',
         x: 0,
         y: 0,
         width: 0.1,
@@ -38,6 +42,40 @@ const optionalInitialsField = createField({
     type: PdfFormFieldType.Initials,
     isRequired: false,
 });
+
+function createRadioField(id: string) {
+    return createField({
+        id,
+        type: PdfFormFieldType.Circle,
+        groupId: 'radio',
+    });
+}
+
+const radioFieldA = createRadioField('radio-a');
+const radioFieldB = createRadioField('radio-b');
+const radioFieldC = createRadioField('radio-c');
+const radioFields = [
+    radioFieldA,
+    radioFieldB,
+    radioFieldC,
+];
+const limitedFieldA = {
+    ...radioFieldA,
+    groupMaxChecked: 2,
+};
+const limitedFieldB = {
+    ...radioFieldB,
+    groupMaxChecked: 2,
+};
+const limitedFieldC = {
+    ...radioFieldC,
+    groupMaxChecked: 2,
+};
+const limitedFields = [
+    limitedFieldA,
+    limitedFieldB,
+    limitedFieldC,
+];
 
 const allFields = [
     checkboxField,
@@ -99,7 +137,76 @@ describe(isPdfFormFieldFilled.name, () => {
     ]);
 });
 
+describe(isPdfFormFieldGroupFilled.name, () => {
+    const radioFieldOnPageTwo = {
+        ...radioFieldC,
+        pageNumber: 2,
+    };
+    const groups = getPdfFormFieldGroups([
+        radioFieldA,
+        radioFieldB,
+        radioFieldOnPageTwo,
+        checkboxField,
+    ]);
+
+    itCases(isPdfFormFieldGroupFilled, [
+        {
+            it: 'counts a field whose group has a field checked on another page',
+            input: {
+                field: radioFieldA,
+                groups,
+                values: {
+                    'radio-c': true,
+                },
+            },
+            expect: true,
+        },
+        {
+            it: 'does not count a group with nothing checked',
+            input: {
+                field: radioFieldOnPageTwo,
+                groups,
+                values: {
+                    'radio-a': false,
+                },
+            },
+            expect: false,
+        },
+        {
+            it: 'only checks the field itself when it is in no group',
+            input: {
+                field: checkboxField,
+                groups,
+                values: {
+                    'radio-a': true,
+                },
+            },
+            expect: false,
+        },
+    ]);
+});
+
 describe(findUnfilledRequiredPdfFormFields.name, () => {
+    it('lists every field of a required group until one is checked', () => {
+        assert.deepEquals(
+            [
+                findUnfilledRequiredPdfFormFields({
+                    fields: radioFields,
+                    values: {},
+                }),
+                findUnfilledRequiredPdfFormFields({
+                    fields: radioFields,
+                    values: {
+                        'radio-b': true,
+                    },
+                }),
+            ],
+            [
+                radioFields,
+                [],
+            ],
+        );
+    });
     it('skips filled and optional fields', () => {
         assert.deepEquals(
             findUnfilledRequiredPdfFormFields({
@@ -146,6 +253,26 @@ describe(findUnfilledRequiredPdfFormFields.name, () => {
 describe(areRequiredPdfFormFieldsFilled.name, () => {
     itCases(areRequiredPdfFormFieldsFilled, [
         {
+            it: 'passes a required group with one field checked',
+            input: {
+                fields: radioFields,
+                values: {
+                    'radio-b': true,
+                },
+            },
+            expect: true,
+        },
+        {
+            it: 'fails a required group with nothing checked',
+            input: {
+                fields: radioFields,
+                values: {
+                    'radio-b': false,
+                },
+            },
+            expect: false,
+        },
+        {
             it: 'passes when only optional fields are empty',
             input: {
                 fields: allFields,
@@ -169,4 +296,139 @@ describe(areRequiredPdfFormFieldsFilled.name, () => {
             expect: false,
         },
     ]);
+});
+
+describe(setPdfFormFieldValue.name, () => {
+    itCases(setPdfFormFieldValue, [
+        {
+            it: 'unchecks the rest of a group that allows one checked field',
+            input: {
+                field: radioFieldB,
+                groups: getPdfFormFieldGroups(radioFields),
+                values: {
+                    'radio-a': true,
+                },
+                value: true,
+            },
+            expect: {
+                'radio-a': false,
+                'radio-b': true,
+            },
+        },
+        {
+            it: 'checks a field in a group that is under its limit',
+            input: {
+                field: limitedFieldB,
+                groups: getPdfFormFieldGroups(limitedFields),
+                values: {
+                    'radio-a': true,
+                },
+                value: true,
+            },
+            expect: {
+                'radio-a': true,
+                'radio-b': true,
+            },
+        },
+        {
+            it: 'blocks checking a field in a group at its limit',
+            input: {
+                field: limitedFieldC,
+                groups: getPdfFormFieldGroups(limitedFields),
+                values: {
+                    'radio-a': true,
+                    'radio-b': true,
+                },
+                value: true,
+            },
+            expect: undefined,
+        },
+        {
+            it: 'unchecks a field in a group at its limit',
+            input: {
+                field: limitedFieldA,
+                groups: getPdfFormFieldGroups(limitedFields),
+                values: {
+                    'radio-a': true,
+                    'radio-b': true,
+                },
+                value: false,
+            },
+            expect: {
+                'radio-a': false,
+                'radio-b': true,
+            },
+        },
+        {
+            it: "reads the limit from the group rather than the field's own copy",
+            input: {
+                field: radioFieldC,
+                groups: getPdfFormFieldGroups([
+                    limitedFieldA,
+                    limitedFieldB,
+                    radioFieldC,
+                ]),
+                values: {
+                    'radio-a': true,
+                    'radio-b': true,
+                },
+                value: true,
+            },
+            expect: undefined,
+        },
+        {
+            it: 'leaves ungrouped checkboxes alone',
+            input: {
+                field: checkboxField,
+                groups: getPdfFormFieldGroups([
+                    checkboxField,
+                    ...radioFields,
+                ]),
+                values: {
+                    'radio-a': true,
+                },
+                value: true,
+            },
+            expect: {
+                'radio-a': true,
+                checkbox: true,
+            },
+        },
+    ]);
+});
+
+describe(findOverfilledPdfFormFieldGroups.name, () => {
+    it('finds only the group with more checked than its limit', () => {
+        assert.deepEquals(
+            findOverfilledPdfFormFieldGroups({
+                fields: [
+                    ...limitedFields,
+                    {
+                        ...checkboxField,
+                        groupId: 'other',
+                    },
+                ],
+                values: {
+                    [limitedFieldA.id]: true,
+                    [limitedFieldB.id]: true,
+                    [limitedFieldC.id]: true,
+                    [checkboxField.id]: true,
+                },
+            }).map((group) => group.id),
+            ['radio'],
+        );
+    });
+
+    it('accepts a group at its limit', () => {
+        assert.isLengthExactly(
+            findOverfilledPdfFormFieldGroups({
+                fields: limitedFields,
+                values: {
+                    [limitedFieldA.id]: true,
+                    [limitedFieldB.id]: true,
+                },
+            }),
+            0,
+        );
+    });
 });

@@ -4,6 +4,8 @@ import {describe, it, itCases} from '@augment-vir/test';
 import {
     createPdfFormField,
     getPdfFormFieldBoxBounds,
+    getPdfFormFieldGroup,
+    getPdfFormFieldGroups,
     movePdfFormFieldBox,
     movePdfFormFieldBoxes,
     PdfFormFieldType,
@@ -181,6 +183,7 @@ describe(createPdfFormField.name, () => {
                 type: PdfFormFieldType.Checkbox,
                 pageNumber: 2,
                 isRequired: false,
+                name: '',
                 x: 0.45,
                 y: 0.475,
                 width: 0.1,
@@ -208,4 +211,158 @@ describe(createPdfFormField.name, () => {
             },
         );
     });
+});
+
+describe(getPdfFormFieldGroup.name, () => {
+    const groupedCheckbox = {
+        ...baseBox,
+        id: 'checkbox',
+        type: PdfFormFieldType.Checkbox,
+        pageNumber: 1,
+        isRequired: false,
+        name: '',
+        groupId: 'group',
+    };
+    const groupedCircle = {
+        ...groupedCheckbox,
+        id: 'circle',
+        type: PdfFormFieldType.Circle,
+    };
+    const groupedText = {
+        ...groupedCheckbox,
+        id: 'text',
+        type: PdfFormFieldType.Text,
+    };
+    const fields = [
+        groupedCheckbox,
+        groupedText,
+        groupedCircle,
+        {
+            ...groupedCheckbox,
+            id: 'other-group',
+            groupId: 'other',
+        },
+    ];
+
+    it('includes only fields of types that can be grouped', () => {
+        assert.deepEquals(
+            getPdfFormFieldGroup({
+                field: groupedCircle,
+                groups: getPdfFormFieldGroups(fields),
+            }),
+            [
+                groupedCheckbox,
+                groupedCircle,
+            ],
+        );
+    });
+    it("puts a field of a type that can't be grouped in a group of its own", () => {
+        assert.deepEquals(
+            getPdfFormFieldGroup({
+                field: groupedText,
+                groups: getPdfFormFieldGroups(fields),
+            }),
+            [
+                groupedText,
+            ],
+        );
+    });
+});
+
+describe(getPdfFormFieldGroups.name, () => {
+    const checkbox = {
+        ...baseBox,
+        id: 'checkbox',
+        type: PdfFormFieldType.Checkbox,
+        pageNumber: 1,
+        isRequired: false,
+        name: '',
+    };
+
+    it('lists each group once in the order its first field appears', () => {
+        const firstSize = {
+            ...checkbox,
+            groupId: 'size',
+            groupName: 'Size',
+            groupMaxChecked: 2,
+        };
+        const color = {
+            ...checkbox,
+            groupId: 'color',
+        };
+        const secondSize = {
+            ...checkbox,
+            pageNumber: 2,
+            groupId: 'size',
+        };
+
+        assert.deepEquals(
+            getPdfFormFieldGroups([
+                firstSize,
+                checkbox,
+                {
+                    ...checkbox,
+                    type: PdfFormFieldType.Text,
+                    groupId: 'text',
+                },
+                color,
+                secondSize,
+            ]),
+            [
+                {
+                    id: 'size',
+                    groupNumber: 1,
+                    name: 'Size',
+                    maxChecked: 2,
+                    fields: [
+                        firstSize,
+                        secondSize,
+                    ],
+                },
+                {
+                    id: 'color',
+                    groupNumber: 2,
+                    name: undefined,
+                    maxChecked: 1,
+                    fields: [
+                        color,
+                    ],
+                },
+            ],
+        );
+    });
+
+    itCases(
+        (groupMaxChecked: number) => {
+            return getPdfFormFieldGroups([
+                {
+                    ...checkbox,
+                    groupId: 'size',
+                    groupMaxChecked,
+                },
+            ])[0]?.maxChecked;
+        },
+        [
+            {
+                it: 'raises a limit of 0 to 1',
+                input: 0,
+                expect: 1,
+            },
+            {
+                it: 'raises a negative limit to 1',
+                input: -2,
+                expect: 1,
+            },
+            {
+                it: 'rounds a fractional limit down',
+                input: 2.7,
+                expect: 2,
+            },
+            {
+                it: 'replaces a NaN limit with 1',
+                input: Number.NaN,
+                expect: 1,
+            },
+        ],
+    );
 });

@@ -37,7 +37,8 @@ export const MyFormApp = defineElement()({
                 })}
                 ${listen(PdfVirFormEditor.events.assigneesChange, (event) => {
                     updateState({
-                        assignees: event.detail,
+                        assignees: event.detail.assignees,
+                        fields: event.detail.fields,
                     });
                 })}
             ></${PdfVirFormEditor}>

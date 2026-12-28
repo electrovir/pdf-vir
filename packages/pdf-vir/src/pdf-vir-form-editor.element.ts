@@ -1,4 +1,4 @@
-import {assertWrap} from '@augment-vir/assert';
+import {assertWrap, check} from '@augment-vir/assert';
 import {
     getObjectTypedEntries,
     getObjectTypedValues,
@@ -12,10 +12,12 @@ import {
     defineElement,
     defineElementEvent,
     html,
+    keyed,
     listen,
     nothing,
     onDomCreated,
     repeat,
+    type HtmlInterpolation,
 } from 'element-vir';
 import {
     noUserSelect,
@@ -32,9 +34,17 @@ import {pdfVirIcons} from './icons.js';
 import {type PagePointSize} from './page-layout.js';
 import {getPdfFormAssigneeColor, type PdfFormAssignee} from './pdf-form-assignee.js';
 import {pdfFormCssVars} from './pdf-form-css-vars.js';
+import {buildPdfFormFieldGroupBoxCss} from './pdf-form-field-group-box.js';
+import {
+    getPdfFormFieldGroupLabel,
+    setPdfFormFieldsGroup,
+    syncPdfFormFieldGroupSettings,
+} from './pdf-form-field-group-settings.js';
+import {selectPdfFormFields} from './pdf-form-field-selection.js';
 import {
     createPdfFormField,
     getPdfFormFieldBoxBounds,
+    getPdfFormFieldGroups,
     movePdfFormFieldBoxes,
     pdfFormFieldConfig,
     PdfFormFieldType,
@@ -45,11 +55,8 @@ import {
     defaultPdfVirAssigneeListI18n,
     PdfVirAssigneeList,
 } from './pdf-vir-assignee-list.element.js';
-import {
-    defaultPdfVirFormFieldI18n,
-    PdfFormFieldSelection,
-    PdfVirFormField,
-} from './pdf-vir-form-field.element.js';
+import {defaultPdfVirFieldListI18n, PdfVirFieldList} from './pdf-vir-field-list.element.js';
+import {defaultPdfVirFormFieldI18n, PdfVirFormField} from './pdf-vir-form-field.element.js';
 import {defaultPdfVirFormFillerI18n, PdfVirFormFiller} from './pdf-vir-form-filler.element.js';
 import {
     PdfVir,
@@ -80,13 +87,14 @@ export const defaultPdfVirFormEditorI18n = {
         return `This removes all ${fieldCount} field${fieldCount === 1 ? '' : 's'} you've added and cannot be undone.`;
     },
     ...defaultPdfVirFormFieldI18n,
+    ...defaultPdfVirFieldListI18n,
     ...defaultPdfVirAssigneeListI18n,
     ...defaultPdfVirFormFillerI18n,
 };
 
 /**
- * Inputs for {@link PdfVirFormEditor}. Everything except `fields`, `assignees`, and `i18n` is passed
- * straight through to the inner {@link PdfVir}.
+ * Inputs for {@link PdfVirFormEditor}. Everything except `fields`, `assignees`, the `render*` hooks,
+ * and `i18n` is passed straight through to the inner {@link PdfVir}.
  *
  * @category Internal
  */
@@ -96,13 +104,54 @@ export type PdfVirFormEditorInputs = Omit<PdfVirInputs, 'renderPageOverlay'> & {
         /**
          * Who fields can be assigned to. When given, the palette gets a list that picks the
          * assignee of newly placed fields and can add, rename, recolor, and remove assignees
-         * through `assigneesChange`. Removing an assignee also emits `fieldsChange` with that
-         * assignee's fields unassigned. Each field's toolbar gets a dropdown that reassigns it, and
-         * fields are colored by assignee. Omit to place unassigned fields.
+         * through `assigneesChange`, which also carries the fields because removing an assignee
+         * leaves theirs assigned to no one. Each field's toolbar gets a dropdown that reassigns it,
+         * and fields are colored by assignee. Omit to place unassigned fields.
          */
         assignees: ReadonlyArray<Readonly<PdfFormAssignee>>;
+        /**
+         * Adds the consumer's own controls to the selected field's toolbar, such as a picker for
+         * the data that fills the field. Store what they pick in each field's `customData`.
+         */
+        renderFieldControls: (params: Readonly<PdfVirFieldControlsParams>) => HtmlInterpolation;
+        /**
+         * Adds the consumer's own content to a field's row in the Fields list beside each page,
+         * such as a label for the data that fills the field.
+         */
+        renderFieldListDetail: (
+            params: Readonly<{
+                field: Readonly<PdfFormField>;
+            }>,
+        ) => HtmlInterpolation;
         i18n: Readonly<PartialWithUndefined<PdfVirFormEditorI18n>>;
     }>;
+
+/**
+ * Params for `renderFieldControls` in {@link PdfVirFormEditorInputs}.
+ *
+ * @category Internal
+ */
+export type PdfVirFieldControlsParams = {
+    /** Every selected field, which the toolbar's controls all change together. */
+    fields: ReadonlyArray<Readonly<PdfFormField>>;
+    /**
+     * Swaps in the given fields, matched by `id`, and emits `fieldsChange`. Fields left out stay as
+     * they are. A changed field's group settings (assignee, "Required?", and the group's name and
+     * limit) are copied to the rest of its group.
+     */
+    updateFields: (changedFields: ReadonlyArray<Readonly<PdfFormField>>) => void;
+};
+
+/**
+ * Detail of {@link PdfVirFormEditor}'s `assigneesChange` event.
+ *
+ * @category Internal
+ */
+export type PdfVirAssigneesChangeDetail = {
+    assignees: PdfFormAssignee[];
+    /** Every field, with the fields of a removed assignee unassigned. */
+    fields: PdfFormField[];
+};
 
 /**
  * Every piece of text {@link PdfVirFormEditor} renders, so that a consumer can translate or reword
@@ -121,8 +170,11 @@ export type PdfVirFormEditorI18n = typeof defaultPdfVirFormEditorI18n;
  * the user goes back to editing. Whatever is filled in during a preview stays in this element for
  * the next preview and is never emitted.
  *
- * Controlled: every edit only emits `fieldsChange` or `assigneesChange` with the full new list.
- * Nothing changes on screen until that list is passed back in as `fields` or `assignees`.
+ * Controlled: every edit only emits `fieldsChange` or `assigneesChange` with the full new lists.
+ * Nothing changes on screen until those lists are passed back in as `fields` and `assignees`.
+ *
+ * Fills the width it is given. When that is narrow, it leaves out the Fields list beside each page,
+ * and when it is narrower still, it moves the palette above the PDF.
  *
  * @category Main
  */
@@ -136,8 +188,18 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
         return css`
             :host {
                 display: flex;
-                gap: 16px;
                 box-sizing: border-box;
+                /* A size container ignores the width of its contents, so it needs one of its own. */
+                container-type: inline-size;
+                width: 100%;
+                min-height: 0;
+            }
+
+            .layout {
+                display: flex;
+                flex-grow: 1;
+                gap: 16px;
+                min-width: 0;
                 min-height: 0;
             }
 
@@ -146,7 +208,7 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                 flex-direction: column;
                 gap: 8px;
                 flex-shrink: 0;
-                width: 200px;
+                width: 160px;
             }
 
             .clear-all-button {
@@ -208,20 +270,77 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                 ${viraShadows.menuShadow}
             }
 
+            .page-sides {
+                position: relative;
+                flex-shrink: 0;
+                width: 180px;
+                overflow: hidden;
+            }
+
+            .page-side {
+                position: absolute;
+                left: 0;
+                right: 0;
+                display: flex;
+                flex-direction: column;
+            }
+
             ${PdfVir}, ${PdfVirFormFiller} {
                 flex-grow: 1;
                 min-width: 0;
-                /* Drop the viewer's default fixed height so it stretches to this host's height. */
+                min-height: 0;
+                /* Drop the viewer's default fixed size so it stretches to this host's size. */
+                width: auto;
                 height: auto;
+            }
+
+            @container (max-width: 760px) {
+                .page-sides {
+                    display: none;
+                }
+            }
+
+            @container (max-width: 560px) {
+                .layout {
+                    flex-direction: column;
+                    gap: 8px;
+                }
+
+                .palette {
+                    flex-direction: row;
+                    flex-wrap: wrap;
+                    align-items: center;
+                    width: auto;
+                }
+
+                .palette-block {
+                    gap: 4px;
+                    padding: 4px 8px;
+                }
+
+                .palette-spacer {
+                    display: none;
+                }
+
+                ${PdfVirAssigneeList} {
+                    width: 100%;
+                    margin-bottom: 0;
+                }
             }
         `;
     },
     events: {
         fieldsChange: defineElementEvent<PdfFormField[]>(),
-        assigneesChange: defineElementEvent<PdfFormAssignee[]>(),
+        /** Save both: `fields` differs from the current fields when an assignee was removed. */
+        assigneesChange: defineElementEvent<PdfVirAssigneesChangeDetail>(),
     },
     state() {
         return {
+            /**
+             * Changes each time this element is inserted, which resets this state. Keying the
+             * template on it rebuilds the contents too, so that every `onDomCreated` runs again.
+             */
+            mountKey: randomString(),
             /** The last id is the field that shows the selection's toolbar. */
             selectedFieldIds: [] as string[],
             /** The selection box being dragged across a page, in fractions of that page. */
@@ -249,8 +368,8 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                   },
             isClearConfirmationOpen: false,
             isPreviewing: false,
-            /** Where the editor's viewer was scrolled when the preview opened. */
-            previewScrollPosition: undefined as undefined | PdfScrollPosition,
+            /** Where the document was scrolled when the preview was last opened or closed. */
+            viewerScrollPosition: undefined as undefined | PdfScrollPosition,
             /**
              * What was filled in while previewing. Kept between previews but never emitted, so none
              * of it reaches the consumer.
@@ -269,6 +388,9 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                   },
             editViewer: {
                 current: undefined as undefined | (typeof PdfVir)['InstanceType'],
+            },
+            previewFiller: {
+                current: undefined as undefined | (typeof PdfVirFormFiller)['InstanceType'],
             },
             paletteDragListeners: {
                 current: undefined as undefined | AbortController,
@@ -289,11 +411,51 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
             pageSizes: {
                 current: {} as Record<number, PagePointSize | undefined>,
             },
+            /** The mounted pages, each of which gets a field list beside it. */
+            pageSidePageNumbers: [] as number[],
+            /**
+             * Where each mounted page sits beside the viewer, relative to the `.page-sides` column,
+             * so that each page's field list lines up with its page. Kept out of the reactive state
+             * because it changes on every scroll frame, so it is written straight to the field
+             * lists' wrappers instead of re-rendering.
+             */
+            pageSidePositions: {
+                current: [] as {
+                    pageNumber: number;
+                    top: number;
+                    height: number;
+                }[],
+            },
+            pageSideColumn: {
+                current: undefined as undefined | HTMLElement,
+            },
+            /** Set on every render so that the scroll and resize listeners use the latest one. */
+            measurePageSides: {
+                /** Lines each field list back up with its page. */
+                current: undefined as undefined | (() => void),
+            },
+            pageSideFrame: {
+                current: undefined as undefined | number,
+            },
+            pageLayerResizeObserver: {
+                current: undefined as undefined | ResizeObserver,
+            },
+            viewerScrollListener: {
+                current: undefined as undefined | AbortController,
+            },
         };
     },
     render({inputs, state, updateState, dispatch, events, cssVars}) {
         const i18n = mergeDefinedProperties(defaultPdfVirFormEditorI18n, inputs.i18n);
         const assignees = inputs.assignees || [];
+        /** The inputs that both the edit viewer and the preview filler take as they are. */
+        const viewerInputs = omitObjectKeys(inputs, [
+            'fields',
+            'assignees',
+            'renderFieldControls',
+            'renderFieldListDetail',
+            'i18n',
+        ]);
         const activeAssigneeId =
             state.activeAssignee &&
             (state.activeAssignee.assigneeId == undefined ||
@@ -304,6 +466,7 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
         const selectedFields = inputs.fields.filter((field) => {
             return state.selectedFieldIds.includes(field.id);
         });
+        const groups = getPdfFormFieldGroups(inputs.fields);
         const controlsFieldId = state.selectedFieldIds.findLast((id) => {
             return selectedFields.some((field) => field.id === id);
         });
@@ -319,6 +482,20 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
             dispatch(
                 new events.fieldsChange({
                     detail: fields,
+                }),
+            );
+        }
+
+        function updateFields(changedFields: ReadonlyArray<Readonly<PdfFormField>>) {
+            emitFields(
+                syncPdfFormFieldGroupSettings({
+                    fields: inputs.fields.map((field) => {
+                        return (
+                            changedFields.find((changedField) => changedField.id === field.id) ||
+                            field
+                        );
+                    }),
+                    sourceFieldIds: changedFields.map((field) => field.id),
                 }),
             );
         }
@@ -341,6 +518,47 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                     return layer.isConnected && layer.rect.width && layer.rect.height;
                 });
         }
+
+        /** Measures on the next frame, at most once per frame. */
+        state.measurePageSides.current = () => {
+            if (state.pageSideFrame.current != undefined) {
+                return;
+            }
+            state.pageSideFrame.current = requestAnimationFrame(() => {
+                state.pageSideFrame.current = undefined;
+                const column = state.pageSideColumn.current;
+                if (!column?.isConnected) {
+                    return;
+                }
+                const columnTop = column.getBoundingClientRect().top;
+                state.pageSidePositions.current = getVisiblePageLayers().map((layer) => {
+                    return {
+                        pageNumber: layer.pageNumber,
+                        top: layer.rect.top - columnTop,
+                        height: layer.rect.height,
+                    };
+                });
+                const pageNumbers = state.pageSidePositions.current.map(
+                    (position) => position.pageNumber,
+                );
+
+                if (check.jsonEquals(pageNumbers, state.pageSidePageNumbers)) {
+                    column.querySelectorAll<HTMLElement>('.page-side').forEach((pageSide) => {
+                        const position = state.pageSidePositions.current.find((entry) => {
+                            return String(entry.pageNumber) === pageSide.dataset.pageNumber;
+                        });
+                        if (position) {
+                            pageSide.style.top = `${position.top}px`;
+                            pageSide.style.height = `${position.height}px`;
+                        }
+                    });
+                } else {
+                    updateState({
+                        pageSidePageNumbers: pageNumbers,
+                    });
+                }
+            });
+        };
 
         function findPageLayerAt({
             clientX,
@@ -476,30 +694,17 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
         }
 
         /**
-         * Applies an edit of one field to the whole selection when that field is part of it: its
-         * move shifts every selected field and its "Required?" and assignee changes are copied to
-         * them, while a resize stays on that field alone.
+         * Applies the move or resize of one field. A move shifts the whole selection when that
+         * field is part of it, while a resize stays on that field alone.
          */
         function applyFieldChange(changedField: Readonly<PdfFormField>) {
-            const previousField = inputs.fields.find((field) => field.id === changedField.id);
-            if (!previousField || !selectedFields.includes(previousField)) {
+            const previousField = selectedFields.find((field) => field.id === changedField.id);
+            if (!previousField) {
                 return inputs.fields.map((field) => {
                     return field.id === changedField.id ? changedField : field;
                 });
             }
 
-            const sharedChanges: Partial<Pick<PdfFormField, 'isRequired' | 'assigneeId'>> = {
-                ...(changedField.isRequired === previousField.isRequired
-                    ? {}
-                    : {
-                          isRequired: changedField.isRequired,
-                      }),
-                ...(changedField.assigneeId === previousField.assigneeId
-                    ? {}
-                    : {
-                          assigneeId: changedField.assigneeId,
-                      }),
-            };
             const movedFields = movePdfFormFieldBoxes({
                 boxes: selectedFields.map((field) => {
                     return field === previousField
@@ -515,44 +720,7 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
             });
 
             return inputs.fields.map((field) => {
-                const movedField = movedFields.find((moved) => moved.id === field.id);
-                return movedField
-                    ? {
-                          ...movedField,
-                          ...sharedChanges,
-                      }
-                    : field;
-            });
-        }
-
-        function selectField(fieldId: string, selection: PdfFormFieldSelection) {
-            const isSelected = selectedFields.some((field) => field.id === fieldId);
-            const otherIds = state.selectedFieldIds.filter((id) => id !== fieldId);
-
-            const selectionHandlers: Record<PdfFormFieldSelection, () => string[]> = {
-                [PdfFormFieldSelection.Only]() {
-                    return [fieldId];
-                },
-                [PdfFormFieldSelection.Grab]() {
-                    return isSelected
-                        ? [
-                              ...otherIds,
-                              fieldId,
-                          ]
-                        : [fieldId];
-                },
-                [PdfFormFieldSelection.Toggle]() {
-                    return isSelected
-                        ? otherIds
-                        : [
-                              ...otherIds,
-                              fieldId,
-                          ];
-                },
-            };
-
-            updateState({
-                selectedFieldIds: selectionHandlers[selection](),
+                return movedFields.find((movedField) => movedField.id === field.id) || field;
             });
         }
 
@@ -581,6 +749,12 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
         function updateMarquee(event: Readonly<PointerEvent>, layer: Readonly<HTMLElement>) {
             const marquee = state.marquee;
             if (marquee?.pointerId !== event.pointerId) {
+                return;
+            } else if (!event.buttons) {
+                /* A page unmounted while the box is dragged across it never gets the release. */
+                updateState({
+                    marquee: undefined,
+                });
                 return;
             }
             const end = readPagePoint(event, layer);
@@ -643,6 +817,59 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                     `}
                 ></div>
             `;
+        }
+
+        /**
+         * Draws a labeled box behind each group's fields on the page, so that grouped fields can be
+         * told apart without selecting them.
+         */
+        function renderGroupBoxes(pageNumber: number) {
+            return groups.map((group) => {
+                const boxCss = buildPdfFormFieldGroupBoxCss({
+                    fields: group.fields,
+                    pageNumber,
+                });
+                if (!boxCss) {
+                    return nothing;
+                }
+                const isGroupSelected = group.fields.some((field) => {
+                    return selectedFields.includes(field);
+                });
+
+                return html`
+                    <div
+                        style=${css`
+                            ${boxCss}
+                            border: ${isGroupSelected ? 2 : 1}px solid
+                                ${pdfFormCssVars['pdf-vir-group-color'].value};
+                            background-color: color-mix(
+                                in srgb,
+                                ${pdfFormCssVars['pdf-vir-group-color'].value} 10%,
+                                transparent
+                            );
+                        `}
+                    >
+                        <span
+                            style=${css`
+                                position: absolute;
+                                bottom: 100%;
+                                left: -1px;
+                                padding: 0 4px;
+                                border-radius: 3px 3px 0 0;
+                                background-color: ${pdfFormCssVars['pdf-vir-group-color'].value};
+                                color: ${pdfFormCssVars['pdf-vir-page-background-color'].value};
+                                font-size: 11px;
+                                white-space: nowrap;
+                            `}
+                        >
+                            ${getPdfFormFieldGroupLabel({
+                                group,
+                                i18n,
+                            })}
+                        </span>
+                    </div>
+                `;
+            });
         }
 
         function renderMarquee(pageNumber: number) {
@@ -751,8 +978,17 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                     icon: pdfVirIcons.edit,
                 })}
                     ${listen('click', () => {
+                        const previewViewer = state.previewFiller.current?.shadowRoot.querySelector(
+                            PdfVir.tagName,
+                        );
                         updateState({
                             isPreviewing: false,
+                            viewerScrollPosition:
+                                previewViewer instanceof PdfVir
+                                    ? readPdfScrollPosition({
+                                          element: previewViewer,
+                                      }) || state.viewerScrollPosition
+                                    : state.viewerScrollPosition,
                         });
                     })}
                 ></${ViraButton}>
@@ -793,18 +1029,21 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
         function renderPreviewFiller() {
             return html`
                 <${PdfVirFormFiller.assign({
-                    ...omitObjectKeys(inputs, [
-                        'fields',
-                        'assignees',
-                        'i18n',
-                    ]),
+                    ...viewerInputs,
                     fields: inputs.fields,
                     values: state.preview.values,
                     adoptedSignerName: state.preview.signerName,
                     assigneeId: previewAssigneeId,
-                    initialScrollPosition: state.previewScrollPosition,
+                    initialScrollPosition:
+                        state.viewerScrollPosition || inputs.initialScrollPosition,
                     i18n,
                 })}
+                    ${onDomCreated((element) => {
+                        state.previewFiller.current = assertWrap.instanceOf(
+                            element,
+                            PdfVirFormFiller,
+                        );
+                    })}
                     ${listen(PdfVirFormFiller.events.valuesChange, (event) => {
                         updateState({
                             preview: {
@@ -839,11 +1078,11 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                         updateState({
                             selectedFieldIds: [],
                             isPreviewing: true,
-                            previewScrollPosition: state.editViewer.current
+                            viewerScrollPosition: state.editViewer.current
                                 ? readPdfScrollPosition({
                                       element: state.editViewer.current,
-                                  })
-                                : undefined,
+                                  }) || state.viewerScrollPosition
+                                : state.viewerScrollPosition,
                         });
                     })}
                 ></${ViraButton}>
@@ -866,20 +1105,18 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                                       );
                                   });
 
-                                  if (orphanedFields.length) {
-                                      emitFields(
-                                          inputs.fields.map((field) => {
-                                              return orphanedFields.includes(field)
-                                                  ? omitObjectKeys(field, [
-                                                        'assigneeId',
-                                                    ])
-                                                  : field;
-                                          }),
-                                      );
-                                  }
                                   dispatch(
                                       new events.assigneesChange({
-                                          detail: event.detail,
+                                          detail: {
+                                              assignees: event.detail,
+                                              fields: inputs.fields.map((field) => {
+                                                  return orphanedFields.includes(field)
+                                                      ? omitObjectKeys(field, [
+                                                            'assigneeId',
+                                                        ])
+                                                      : field;
+                                              }),
+                                          },
                                       }),
                                   );
                               })}
@@ -932,11 +1169,9 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
         function renderEditViewer() {
             return html`
                 <${PdfVir.assign({
-                    ...omitObjectKeys(inputs, [
-                        'fields',
-                        'assignees',
-                        'i18n',
-                    ]),
+                    ...viewerInputs,
+                    initialScrollPosition:
+                        state.viewerScrollPosition || inputs.initialScrollPosition,
                     renderPageOverlay({pageNumber, pageSize}) {
                         state.pageSizes.current[pageNumber] = pageSize;
                         return html`
@@ -949,10 +1184,13 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                                     ${noUserSelect}
                                 `}
                                 ${onDomCreated((element) => {
-                                    state.pageLayers.current[pageNumber] = assertWrap.instanceOf(
-                                        element,
-                                        HTMLElement,
-                                    );
+                                    const layer = assertWrap.instanceOf(element, HTMLElement);
+                                    const oldLayer = state.pageLayers.current[pageNumber];
+                                    if (oldLayer) {
+                                        state.pageLayerResizeObserver.current?.unobserve(oldLayer);
+                                    }
+                                    state.pageLayers.current[pageNumber] = layer;
+                                    state.pageLayerResizeObserver.current?.observe(layer);
                                 })}
                                 ${listen('pointerdown', (event) => {
                                     /* Touch presses are left alone so they can still scroll and pinch. */
@@ -1012,6 +1250,7 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                                     }
                                 })}
                             >
+                                ${renderGroupBoxes(pageNumber)}
                                 ${repeat(
                                     inputs.fields.filter((field) => {
                                         return field.pageNumber === pageNumber;
@@ -1023,17 +1262,52 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                                                 field,
                                                 isSelected: selectedFields.includes(field),
                                                 showControls: field.id === controlsFieldId,
+                                                selectedFields:
+                                                    field.id === controlsFieldId
+                                                        ? selectedFields
+                                                        : undefined,
                                                 selectionBox:
                                                     field.id === controlsFieldId
                                                         ? getSelectionBox(pageNumber)
                                                         : undefined,
                                                 assignees,
+                                                groups,
+                                                customControls:
+                                                    field.id === controlsFieldId &&
+                                                    inputs.renderFieldControls
+                                                        ? inputs.renderFieldControls({
+                                                              fields: selectedFields,
+                                                              updateFields,
+                                                          })
+                                                        : undefined,
                                                 i18n,
                                             })}
                                                 ${listen(
                                                     PdfVirFormField.events.fieldChange,
                                                     (event) => {
                                                         emitFields(applyFieldChange(event.detail));
+                                                    },
+                                                )}
+                                                ${listen(
+                                                    PdfVirFormField.events.settingsChange,
+                                                    (event) => {
+                                                        updateFields(event.detail);
+                                                    },
+                                                )}
+                                                ${listen(
+                                                    PdfVirFormField.events.groupIdChange,
+                                                    (event) => {
+                                                        emitFields(
+                                                            setPdfFormFieldsGroup({
+                                                                fields: inputs.fields,
+                                                                fieldIds: [
+                                                                    /* A new group takes the settings of the first. */
+                                                                    field.id,
+                                                                    ...state.selectedFieldIds,
+                                                                ],
+                                                                groupId: event.detail,
+                                                            }),
+                                                        );
                                                     },
                                                 )}
                                                 ${listen(
@@ -1050,6 +1324,9 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                                                                 return {
                                                                     ...original,
                                                                     id: randomString(),
+                                                                    customData: structuredClone(
+                                                                        original.customData,
+                                                                    ),
                                                                 };
                                                             }),
                                                         ]);
@@ -1058,7 +1335,14 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                                                 ${listen(
                                                     PdfVirFormField.events.fieldSelect,
                                                     (event) => {
-                                                        selectField(field.id, event.detail);
+                                                        updateState({
+                                                            selectedFieldIds: selectPdfFormFields({
+                                                                selectedFieldIds:
+                                                                    state.selectedFieldIds,
+                                                                fieldIds: [field.id],
+                                                                selection: event.detail,
+                                                            }),
+                                                        });
                                                     },
                                                 )}
                                                 ${listen(
@@ -1076,74 +1360,151 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                 })}
                     ${onDomCreated((element) => {
                         state.editViewer.current = assertWrap.instanceOf(element, PdfVir);
+                        state.viewerScrollListener.current?.abort();
+                        const abortController = new AbortController();
+                        state.viewerScrollListener.current = abortController;
+                        /* `scroll` doesn't leave the viewer's shadow root, so listen inside it. */
+                        state.editViewer.current.shadowRoot.addEventListener(
+                            'scroll',
+                            () => {
+                                state.measurePageSides.current?.();
+                            },
+                            {
+                                capture: true,
+                                signal: abortController.signal,
+                            },
+                        );
                     })}
                 ></${PdfVir}>
+                <div
+                    class="page-sides"
+                    ${onDomCreated((element) => {
+                        state.pageSideColumn.current = assertWrap.instanceOf(element, HTMLElement);
+                        state.measurePageSides.current?.();
+                    })}
+                >
+                    ${repeat(
+                        state.pageSidePageNumbers,
+                        (pageNumber) => pageNumber,
+                        (pageNumber) => {
+                            const position = state.pageSidePositions.current.find((entry) => {
+                                return entry.pageNumber === pageNumber;
+                            });
+                            return html`
+                                <div
+                                    class="page-side"
+                                    data-page-number=${pageNumber}
+                                    style=${css`
+                                        top: ${position?.top ?? 0}px;
+                                        height: ${position?.height ?? 0}px;
+                                    `}
+                                >
+                                    <${PdfVirFieldList.assign({
+                                        fields: inputs.fields,
+                                        pageNumber,
+                                        selectedFieldIds: state.selectedFieldIds,
+                                        assignees,
+                                        renderFieldDetail: inputs.renderFieldListDetail,
+                                        i18n,
+                                    })}
+                                        ${listen(PdfVirFieldList.events.fieldsChange, (event) => {
+                                            emitFields(event.detail);
+                                        })}
+                                        ${listen(
+                                            PdfVirFieldList.events.selectedFieldIdsChange,
+                                            (event) => {
+                                                updateState({
+                                                    selectedFieldIds: event.detail,
+                                                });
+                                            },
+                                        )}
+                                        ${listen(
+                                            PdfVirFieldList.events.selectedFieldsDelete,
+                                            () => {
+                                                deleteSelectedFields();
+                                            },
+                                        )}
+                                    ></${PdfVirFieldList}>
+                                </div>
+                            `;
+                        },
+                    )}
+                </div>
             `;
         }
 
-        return html`
-            <div
-                class="palette ${assignees.length ? 'has-assignees' : ''}"
-                style=${css`
-                    ${cssVars['pdf-vir-form-editor-palette-assignee-color']
-                        .name}: ${getPdfFormAssigneeColor({
-                        assignees,
-                        assigneeId: activeAssigneeId,
-                    }).uiAccent};
-                `}
-            >
-                ${state.isPreviewing ? renderPreviewSidebar() : renderEditSidebar()}
-            </div>
-            ${state.isPreviewing ? renderPreviewFiller() : renderEditViewer()}
-            ${state.paletteDrag ? renderDragGhost(state.paletteDrag) : nothing}
-            <${ViraModal.assign({
-                open: state.isClearConfirmationOpen,
-                modalTitle: i18n.clearConfirmationTitle,
-            })}
-                ${listen(ViraModal.events.modalClose, () => {
-                    updateState({
-                        isClearConfirmationOpen: false,
-                    });
-                })}
-            >
-                <p class="clear-confirmation-message">
-                    ${i18n.clearConfirmationMessage(inputs.fields.length)}
-                </p>
-                <div class="clear-confirmation-buttons">
-                    <${ViraButton.assign({
-                        text: i18n.cancel,
-                        buttonEmphasis: ViraEmphasis.Subtle,
-                    })}
-                        ${listen('click', () => {
-                            updateState({
-                                isClearConfirmationOpen: false,
-                            });
-                        })}
-                    ></${ViraButton}>
-                    <${ViraButton.assign({
-                        text: i18n.clearAll,
-                        icon: pdfVirIcons.trash,
-                        color: ViraColorVariant.Danger,
-                    })}
-                        ${listen('click', () => {
-                            emitFields([]);
-                            updateState({
-                                selectedFieldIds: [],
-                                isClearConfirmationOpen: false,
-                            });
-                        })}
-                    ></${ViraButton}>
+        return keyed(
+            state.mountKey,
+            html`
+                <div class="layout">
+                    <div
+                        class="palette ${assignees.length ? 'has-assignees' : ''}"
+                        style=${css`
+                            ${cssVars['pdf-vir-form-editor-palette-assignee-color']
+                                .name}: ${getPdfFormAssigneeColor({
+                                assignees,
+                                assigneeId: activeAssigneeId,
+                            }).uiAccent};
+                        `}
+                    >
+                        ${state.isPreviewing ? renderPreviewSidebar() : renderEditSidebar()}
+                    </div>
+                    ${state.isPreviewing ? renderPreviewFiller() : renderEditViewer()}
                 </div>
-            </${ViraModal}>
-        `;
+                ${state.paletteDrag ? renderDragGhost(state.paletteDrag) : nothing}
+                <${ViraModal.assign({
+                    open: state.isClearConfirmationOpen,
+                    modalTitle: i18n.clearConfirmationTitle,
+                })}
+                    ${listen(ViraModal.events.modalClose, () => {
+                        updateState({
+                            isClearConfirmationOpen: false,
+                        });
+                    })}
+                >
+                    <p class="clear-confirmation-message">
+                        ${i18n.clearConfirmationMessage(inputs.fields.length)}
+                    </p>
+                    <div class="clear-confirmation-buttons">
+                        <${ViraButton.assign({
+                            text: i18n.cancel,
+                            buttonEmphasis: ViraEmphasis.Subtle,
+                        })}
+                            ${listen('click', () => {
+                                updateState({
+                                    isClearConfirmationOpen: false,
+                                });
+                            })}
+                        ></${ViraButton}>
+                        <${ViraButton.assign({
+                            text: i18n.clearAll,
+                            icon: pdfVirIcons.trash,
+                            color: ViraColorVariant.Danger,
+                        })}
+                            ${listen('click', () => {
+                                emitFields([]);
+                                updateState({
+                                    selectedFieldIds: [],
+                                    isClearConfirmationOpen: false,
+                                });
+                            })}
+                        ></${ViraButton}>
+                    </div>
+                </${ViraModal}>
+            `,
+        );
     },
     init({state, updateState}) {
+        /* Catches pages mounting, zooming, and the viewer resizing, none of which scroll. */
+        state.pageLayerResizeObserver.current = new ResizeObserver(() => {
+            state.measurePageSides.current?.();
+        });
         const abortController = new AbortController();
         state.outsideClickListener.current = abortController;
         /**
          * Listens on the window so that a press anywhere on the page, even outside this element,
-         * deselects. Fields and page layers manage the selection themselves, so presses on them are
-         * left alone.
+         * deselects. Fields, page layers, and field lists manage the selection themselves, so
+         * presses on them are left alone.
          */
         window.addEventListener(
             'pointerdown',
@@ -1155,6 +1516,7 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
                         return (
                             target instanceof HTMLElement &&
                             (target.tagName === PdfVirFormField.tagName.toUpperCase() ||
+                                target.tagName === PdfVirFieldList.tagName.toUpperCase() ||
                                 pageLayers.includes(target))
                         );
                     })
@@ -1172,5 +1534,10 @@ export const PdfVirFormEditor = defineElement<PdfVirFormEditorInputs>()({
     cleanup({state}) {
         state.paletteDragListeners.current?.abort();
         state.outsideClickListener.current?.abort();
+        state.viewerScrollListener.current?.abort();
+        state.pageLayerResizeObserver.current?.disconnect();
+        if (state.pageSideFrame.current != undefined) {
+            cancelAnimationFrame(state.pageSideFrame.current);
+        }
     },
 });

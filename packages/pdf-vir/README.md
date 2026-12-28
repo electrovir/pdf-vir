@@ -57,11 +57,17 @@ Zoom immediately scales the already-rendered canvases with CSS, then re-renders 
 
 ### Forms
 
-`PdfVirFormEditor` lets a user build a fillable form on top of a PDF. They drag fields (text, date, checkbox, circle one, signature, initials) from a palette onto the pages, then move, resize, or mark them required. `PdfVirFormFiller` renders those same fields for someone to fill in.
+`PdfVirFormEditor` lets a user build a fillable form on top of a PDF. They drag fields (text, date, checkbox, circle, signature, initials) from a palette onto the pages, then move, resize, or mark them required. `PdfVirFormFiller` renders those same fields for someone to fill in.
 
 Both elements are controlled: they only emit events with the full new data. Nothing changes on screen until you pass that data back in, so you decide where it's stored.
 
+Checkboxes and circles can be grouped like radio buttons, with a limit on how many in a group can be checked.
+
 Pass `assignees` to the editor to let fields be assigned to different signers. Then pass an `assigneeId` to the filler to show only that signer's fields and the unassigned ones.
+
+List fields in the filler's `readOnlyFieldIds` to show them without letting them be filled, such as ones another signer already filled. Listen to its `pagesSeen` event to require that someone scrolls through every page before they finish.
+
+Store your own per-field data in `customData`, and edit it through the editor's `renderFieldControls` input.
 
 <!-- example-link: src/readme-examples/form.example.ts -->
 
@@ -105,7 +111,8 @@ export const MyFormApp = defineElement()({
                 })}
                 ${listen(PdfVirFormEditor.events.assigneesChange, (event) => {
                     updateState({
-                        assignees: event.detail,
+                        assignees: event.detail.assignees,
+                        fields: event.detail.fields,
                     });
                 })}
             ></${PdfVirFormEditor}>

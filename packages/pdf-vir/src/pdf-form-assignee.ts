@@ -42,7 +42,7 @@ export const pdfFormAssigneeShape = defineShape({
 
 /**
  * Someone a form field can be assigned to, such as one signer of a document or a signer role like
- * "Patient". Pass a list of these to `PdfVirFormEditor`'s `assignees` input.
+ * "Buyer". Pass a list of these to `PdfVirFormEditor`'s `assignees` input.
  *
  * @category Internal
  */

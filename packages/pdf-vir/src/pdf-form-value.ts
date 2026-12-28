@@ -1,7 +1,14 @@
-import {type PartialWithUndefined, type Values} from '@augment-vir/common';
+import {arrayToObject, type PartialWithUndefined, type Values} from '@augment-vir/common';
 import {defineShape, recordShape, unionShape} from 'object-shape-tester';
 import {canPdfFormAssigneeFill} from './pdf-form-assignee.js';
-import {pdfFormFieldConfig, type PdfFormField} from './pdf-form-field.js';
+import {
+    findPdfFormFieldGroup,
+    getPdfFormFieldGroup,
+    getPdfFormFieldGroups,
+    pdfFormFieldConfig,
+    type PdfFormField,
+    type PdfFormFieldGroup,
+} from './pdf-form-field.js';
 
 /**
  * Validates {@link PdfFormValues}, such as values loaded from storage before they are passed back
@@ -19,7 +26,8 @@ export const pdfFormValuesShape = defineShape(
 /**
  * What a user has filled into each field of a PDF form, keyed by `PdfFormField.id`. Checkboxes hold
  * a boolean. Text fields hold their text, and signature and initials fields hold the text stamped
- * from the signer's adopted name. A field that hasn't been filled has no entry.
+ * from the signer's adopted name. A field that hasn't been filled has no entry, or holds `false` or
+ * an empty string after its value was removed.
  *
  * @category Internal
  */
@@ -49,8 +57,122 @@ export function isPdfFormFieldFilled({
 }
 
 /**
- * Finds every required field that {@link isPdfFormFieldFilled} says is not filled, in the order the
- * fields were given. With an `assigneeId`, only the fields that assignee can fill are checked:
+ * Same as {@link isPdfFormFieldFilled} but a grouped field counts as filled when any field in its
+ * group is, so that a required group only needs one of its fields checked. `groups` comes from
+ * {@link getPdfFormFieldGroups}.
+ *
+ * @category Internal
+ */
+export function isPdfFormFieldGroupFilled<const Field extends Readonly<PdfFormField>>({
+    field,
+    groups,
+    values,
+}: Readonly<{
+    field: Field;
+    groups: ReadonlyArray<PdfFormFieldGroup<Field>>;
+    values: Readonly<PdfFormValues>;
+}>) {
+    return getPdfFormFieldGroup({
+        field,
+        groups,
+    }).some((member) => {
+        return isPdfFormFieldFilled({
+            field: member,
+            values,
+        });
+    });
+}
+
+/**
+ * Sets one field's value, enforcing the limit of its group like radio buttons do. Checking a field
+ * in a group that allows one checked field unchecks the others. Checking a field in a group that
+ * allows more, while it is already at its limit, is blocked and returns `undefined`. `groups` comes
+ * from {@link getPdfFormFieldGroups}.
+ *
+ * @category Internal
+ */
+export function setPdfFormFieldValue<const Field extends Readonly<PdfFormField>>({
+    field,
+    groups,
+    values,
+    value,
+}: Readonly<{
+    field: Field;
+    groups: ReadonlyArray<PdfFormFieldGroup<Field>>;
+    values: Readonly<PdfFormValues>;
+    value: PdfFormFieldValue;
+}>) {
+    const group = findPdfFormFieldGroup({
+        field,
+        groups,
+    });
+    const checkedSiblings = (group?.fields || []).filter((member) => {
+        return (
+            member.id !== field.id &&
+            isPdfFormFieldFilled({
+                field: member,
+                values,
+            })
+        );
+    });
+    const maxChecked = group?.maxChecked ?? 1;
+
+    if (value === true && maxChecked === 1) {
+        return {
+            ...values,
+            ...arrayToObject(
+                checkedSiblings,
+                (sibling) => {
+                    return {
+                        key: sibling.id,
+                        value: false,
+                    };
+                },
+                {
+                    useRequired: true,
+                },
+            ),
+            [field.id]: value,
+        };
+    } else if (value === true && checkedSiblings.length >= maxChecked) {
+        return undefined;
+    } else {
+        return {
+            ...values,
+            [field.id]: value,
+        };
+    }
+}
+
+/**
+ * Finds every group with more fields checked than its `groupMaxChecked` allows. `PdfVirFormFiller`
+ * never lets that happen, so this is for checking submitted values on a server.
+ * {@link areRequiredPdfFormFieldsFilled} does not check for it.
+ *
+ * @category Internal
+ */
+export function findOverfilledPdfFormFieldGroups<const Field extends Readonly<PdfFormField>>({
+    fields,
+    values,
+}: Readonly<{
+    fields: ReadonlyArray<Field>;
+    values: Readonly<PdfFormValues>;
+}>) {
+    return getPdfFormFieldGroups(fields).filter((group) => {
+        return (
+            group.fields.filter((field) => {
+                return isPdfFormFieldFilled({
+                    field,
+                    values,
+                });
+            }).length > group.maxChecked
+        );
+    });
+}
+
+/**
+ * Finds every required field that {@link isPdfFormFieldGroupFilled} says is not filled, in the order
+ * the fields were given. With an `assigneeId`, only the fields that assignee can fill are checked:
  * their own and those assigned to no one.
  *
  * @category Internal
@@ -67,15 +189,20 @@ export function findUnfilledRequiredPdfFormFields<const Field extends Readonly<P
         assigneeId: string;
     }>
 >) {
-    return fields.filter((field) => {
+    const fillableFields = fields.filter((field) => {
+        return canPdfFormAssigneeFill({
+            field,
+            assigneeId,
+        });
+    });
+    const groups = getPdfFormFieldGroups(fillableFields);
+
+    return fillableFields.filter((field) => {
         return (
             field.isRequired &&
-            canPdfFormAssigneeFill({
+            !isPdfFormFieldGroupFilled({
                 field,
-                assigneeId,
-            }) &&
-            !isPdfFormFieldFilled({
-                field,
+                groups,
                 values,
             })
         );

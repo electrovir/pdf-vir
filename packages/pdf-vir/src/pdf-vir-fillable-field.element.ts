@@ -10,15 +10,23 @@ import {
     defineElementEvent,
     html,
     listen,
+    live,
     nothing,
     type HtmlInterpolation,
 } from 'element-vir';
-import {noUserSelect, ViraIcon} from 'vira';
+import {noUserSelect, PopoverTrigger, tooltip, ViraIcon} from 'vira';
 import {circleMarkPath, pdfVirIcons} from './icons.js';
 import {pdfFormCssVars} from './pdf-form-css-vars.js';
-import {pdfFormFieldConfig, PdfFormFieldType, type PdfFormField} from './pdf-form-field.js';
 import {
-    isPdfFormFieldFilled,
+    findPdfFormFieldGroup,
+    pdfFormFieldConfig,
+    PdfFormFieldType,
+    type PdfFormField,
+    type PdfFormFieldGroup,
+} from './pdf-form-field.js';
+import {
+    isPdfFormFieldGroupFilled,
+    setPdfFormFieldValue,
     type PdfFormFieldValue,
     type PdfFormValues,
 } from './pdf-form-value.js';
@@ -51,11 +59,12 @@ function measureSignatureWidthRatio(text: string, host: Readonly<HTMLElement>) {
 function isMissingValue(
     inputs: Readonly<{
         field: Readonly<PdfFormField>;
+        groups: ReadonlyArray<Readonly<PdfFormFieldGroup>>;
         values: Readonly<PdfFormValues>;
         isReadOnly?: boolean | undefined;
     }>,
 ) {
-    return !inputs.isReadOnly && inputs.field.isRequired && !isPdfFormFieldFilled(inputs);
+    return !inputs.isReadOnly && inputs.field.isRequired && !isPdfFormFieldGroupFilled(inputs);
 }
 
 /**
@@ -72,12 +81,20 @@ export type PdfVirFillableFieldI18n = typeof defaultPdfVirFillableFieldI18n;
  */
 export const defaultPdfVirFillableFieldI18n = {
     /**
-     * Each field's tooltip and accessible name, also drawn inside empty signature and initials
-     * fields.
+     * The accessible name of each field without a `name`, also drawn inside empty signature and
+     * initials fields.
      */
     fieldTypeLabels: mapObjectValues(pdfFormFieldConfig, (type, config) => {
         return config.label;
     }),
+    /** The accessible name of a required field that is still empty. */
+    requiredFieldName(fieldName: string) {
+        return `${fieldName} (required)`;
+    },
+    /** The tooltip of a field that can't be checked because its group is at its limit. */
+    groupLimitReached(maxChecked: number) {
+        return `Only ${maxChecked} can be checked. Uncheck one first.`;
+    },
 };
 
 /**
@@ -93,10 +110,17 @@ export const defaultPdfVirFillableFieldI18n = {
 export const PdfVirFillableField = defineElement<
     {
         field: Readonly<PdfFormField>;
+        /**
+         * The form's groups from `getPdfFormFieldGroups`, so that a field in a group knows whether
+         * its group is filled.
+         */
+        groups: ReadonlyArray<PdfFormFieldGroup>;
         values: Readonly<PdfFormValues>;
     } & PartialWithUndefined<{
         /** Shows the field's value without letting it be changed or focused. */
         isReadOnly: boolean;
+        /** Outlines the field as the one the signer navigated to. */
+        isCurrent: boolean;
         i18n: Readonly<PartialWithUndefined<PdfVirFillableFieldI18n>>;
     }>
 >()({
@@ -110,6 +134,9 @@ export const PdfVirFillableField = defineElement<
         },
         'pdf-vir-fillable-field-read-only'({inputs}) {
             return !!inputs.isReadOnly;
+        },
+        'pdf-vir-fillable-field-current'({inputs}) {
+            return !!inputs.isCurrent;
         },
     },
     styles({hostClasses, cssVars}) {
@@ -148,10 +175,15 @@ export const PdfVirFillableField = defineElement<
                 border: 1px dashed ${pdfFormCssVars['pdf-vir-red-accent-color'].value};
             }
 
+            ${hostClasses['pdf-vir-fillable-field-current'].selector} {
+                outline: 2px solid ${pdfFormCssVars['pdf-vir-field-accent-color'].value};
+                outline-offset: 2px;
+            }
+
             ${hostClasses['pdf-vir-fillable-field-read-only'].selector} {
                 border-color: ${pdfFormCssVars['pdf-vir-page-border-color'].value};
                 background-color: transparent;
-                color: ${pdfFormCssVars['pdf-vir-page-border-color'].value};
+                color: ${pdfFormCssVars['pdf-vir-page-text-color'].value};
             }
 
             .required-marker {
@@ -184,6 +216,19 @@ export const PdfVirFillableField = defineElement<
                 & ${ViraIcon} {
                     height: min(24px, 80cqh);
                     aspect-ratio: 1;
+                }
+
+                &[aria-disabled='true'] {
+                    opacity: 0.4;
+                    cursor: not-allowed;
+                }
+
+                &:disabled {
+                    cursor: default;
+
+                    &.empty {
+                        opacity: 0.4;
+                    }
                 }
             }
 
@@ -252,6 +297,16 @@ export const PdfVirFillableField = defineElement<
                 &.empty:not(:focus)::-webkit-datetime-edit {
                     opacity: 0;
                 }
+
+                /* Undoes the faded text that Safari gives disabled inputs. */
+                &:disabled {
+                    opacity: 1;
+                    -webkit-text-fill-color: currentColor;
+
+                    &::-webkit-calendar-picker-indicator {
+                        display: none;
+                    }
+                }
             }
         `;
     },
@@ -262,6 +317,10 @@ export const PdfVirFillableField = defineElement<
     render({inputs, host, dispatch, events, cssVars}) {
         const i18n = mergeDefinedProperties(defaultPdfVirFillableFieldI18n, inputs.i18n);
         const value = inputs.values[inputs.field.id];
+        const fieldName = inputs.field.name || i18n.fieldTypeLabels[inputs.field.type];
+        const accessibleName = isMissingValue(inputs)
+            ? i18n.requiredFieldName(fieldName)
+            : fieldName;
 
         function emitValue(newValue: PdfFormFieldValue) {
             dispatch(
@@ -274,8 +333,11 @@ export const PdfVirFillableField = defineElement<
         function renderSignatureField() {
             return html`
                 <button
-                    class="fill-button"
-                    title=${i18n.fieldTypeLabels[inputs.field.type]}
+                    class="fill-button ${check.isString(value) && value ? '' : 'empty'}"
+                    aria-label=${check.isString(value) && value
+                        ? `${accessibleName}: ${value}`
+                        : accessibleName}
+                    ?disabled=${inputs.isReadOnly}
                     ${listen('click', () => {
                         dispatch(
                             new events.stampRequest({
@@ -308,12 +370,17 @@ export const PdfVirFillableField = defineElement<
         }
 
         function renderTextInput(inputType: string) {
+            /*
+             * `live` skips writing a value that the input already has. A date input with only some of
+             * its parts filled has an empty value, and writing that back clears the other parts.
+             */
             return html`
                 <input
                     class="text-input ${check.isString(value) && value ? '' : 'empty'}"
                     type=${inputType}
-                    aria-label=${i18n.fieldTypeLabels[inputs.field.type]}
-                    .value=${check.isString(value) ? value : ''}
+                    aria-label=${accessibleName}
+                    ?disabled=${inputs.isReadOnly}
+                    .value=${live(check.isString(value) ? value : '')}
                     ${listen('input', (event) => {
                         emitValue(
                             assertWrap.instanceOf(event.currentTarget, HTMLInputElement).value,
@@ -323,58 +390,68 @@ export const PdfVirFillableField = defineElement<
             `;
         }
 
+        function renderCheckButton(contents: HtmlInterpolation) {
+            const isLimitReached =
+                !inputs.isReadOnly &&
+                !setPdfFormFieldValue({
+                    ...inputs,
+                    value: value !== true,
+                });
+
+            return html`
+                <button
+                    class="fill-button"
+                    role="checkbox"
+                    aria-checked=${value === true}
+                    aria-label=${accessibleName}
+                    aria-disabled=${isLimitReached}
+                    ?disabled=${inputs.isReadOnly}
+                    ${tooltip(
+                        i18n.groupLimitReached(findPdfFormFieldGroup(inputs)?.maxChecked ?? 1),
+                        {
+                            trigger: isLimitReached ? PopoverTrigger.Hover : false,
+                        },
+                    )}
+                    ${listen('click', () => {
+                        if (!isLimitReached) {
+                            emitValue(value !== true);
+                        }
+                    })}
+                >
+                    ${contents}
+                </button>
+            `;
+        }
+
         const fieldTemplates: Record<PdfFormFieldType, () => HtmlInterpolation> = {
             [PdfFormFieldType.Checkbox]() {
-                return html`
-                    <button
-                        class="fill-button"
-                        role="checkbox"
-                        aria-checked=${value === true}
-                        title=${i18n.fieldTypeLabels[inputs.field.type]}
-                        ${listen('click', () => {
-                            emitValue(value !== true);
-                        })}
-                    >
-                        <span class="checkbox">
-                            ${value === true
-                                ? html`
-                                      <${ViraIcon.assign({
-                                          icon: pdfVirIcons.check,
-                                          fitContainer: true,
-                                      })}></${ViraIcon}>
-                                  `
-                                : nothing}
-                        </span>
-                    </button>
-                `;
-            },
-            [PdfFormFieldType.CircleOne]() {
-                return html`
-                    <button
-                        class="fill-button"
-                        role="checkbox"
-                        aria-checked=${value === true}
-                        title=${i18n.fieldTypeLabels[inputs.field.type]}
-                        ${listen('click', () => {
-                            emitValue(value !== true);
-                        })}
-                    >
+                return renderCheckButton(html`
+                    <span class="checkbox">
                         ${value === true
                             ? html`
-                                  <svg
-                                      class="circle-mark"
-                                      viewBox="0 0 100 100"
-                                      preserveAspectRatio="none"
-                                  >
-                                      <path
-                                          vector-effect="non-scaling-stroke"
-                                          d=${circleMarkPath}
-                                      />
-                                  </svg>
+                                  <${ViraIcon.assign({
+                                      icon: pdfVirIcons.check,
+                                      fitContainer: true,
+                                  })}></${ViraIcon}>
                               `
                             : nothing}
-                    </button>
-                `;
+                    </span>
+                `);
+            },
+            [PdfFormFieldType.Circle]() {
+                return renderCheckButton(
+                    value === true
+                        ? html`
+                              <svg
+                                  class="circle-mark"
+                                  viewBox="0 0 100 100"
+                                  preserveAspectRatio="none"
+                              >
+                                  <path vector-effect="non-scaling-stroke" d=${circleMarkPath} />
+                              </svg>
+                          `
+                        : nothing,
+                );
             },
             [PdfFormFieldType.Text]() {
                 return renderTextInput('text');
@@ -390,7 +467,6 @@ export const PdfVirFillableField = defineElement<
         host.style.top = `${inputs.field.y * 100}%`;
         host.style.width = `${inputs.field.width * 100}%`;
         host.style.height = `${inputs.field.height * 100}%`;
-        host.inert = !!inputs.isReadOnly;
 
         return html`
             ${fieldTemplates[inputs.field.type]()}

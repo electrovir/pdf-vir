@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 
-import {assert, assertWrap} from '@augment-vir/assert';
+import {assert, assertWrap, check} from '@augment-vir/assert';
 import {getObjectTypedValues, omitObjectKeys} from '@augment-vir/common';
 import {css, defineElement, html, listen, nothing, type HtmlInterpolation} from 'element-vir';
 import {
@@ -33,6 +33,28 @@ const demoModeLabels: Record<DemoMode, string> = {
 };
 
 const committedDemoPath = '/demo.pdf';
+
+/**
+ * Shows off `PdfVirFormEditor`'s custom field controls: each field's `customData` holds which of
+ * these fills it.
+ */
+enum DemoDataSource {
+    SignerName = 'signer-name',
+    SignerEmail = 'signer-email',
+    TodayDate = 'today-date',
+}
+
+const demoDataSourceLabels: Record<DemoDataSource, string> = {
+    [DemoDataSource.SignerName]: 'Signer name',
+    [DemoDataSource.SignerEmail]: 'Signer email',
+    [DemoDataSource.TodayDate]: "Today's date",
+};
+
+const noDataSourceValue = 'none';
+
+function getDemoDataSource(field: Readonly<PdfFormField>) {
+    return check.isEnumValue(field.customData, DemoDataSource) ? field.customData : undefined;
+}
 
 const demoAssignees: ReadonlyArray<PdfFormAssignee> = [
     {
@@ -92,7 +114,7 @@ export const VirDemo = defineElement()({
         ${PdfVirFormEditor}, ${PdfVirFormFiller} {
             flex-grow: 1;
             width: 100%;
-            max-width: 1000px;
+            max-width: 1300px;
         }
 
         .form-status {
@@ -144,28 +166,94 @@ export const VirDemo = defineElement()({
         const modeTemplates: Record<DemoMode, () => HtmlInterpolation> = {
             [DemoMode.Viewer]: renderViewer,
             [DemoMode.FormEditor]() {
+                function saveFields(newFields: PdfFormField[]) {
+                    const formFieldsByPdf = {
+                        ...state.formFieldsByPdf,
+                        [state.selectedPdf]: newFields,
+                    };
+                    updateState({
+                        formFieldsByPdf,
+                    });
+                    void localDbClient.set.formFields(formFieldsByPdf);
+                }
+
                 return html`
                     <${PdfVirFormEditor.assign({
                         pdfSource: state.selectedPdf,
                         pdfiumWasmUrl: '/pdfium.wasm',
                         fields: state.formFieldsByPdf[state.selectedPdf] ?? [],
                         assignees: state.assignees,
+                        renderFieldControls({fields, updateFields}) {
+                            const dataSources = new Set(fields.map(getDemoDataSource));
+                            const [dataSource] = dataSources;
+
+                            return html`
+                                <${ViraDropdown.assign({
+                                    options: [
+                                        {
+                                            value: noDataSourceValue,
+                                            label: 'No auto fill',
+                                        },
+                                        ...getObjectTypedValues(DemoDataSource).map((value) => {
+                                            return {
+                                                value,
+                                                label: demoDataSourceLabels[value],
+                                            };
+                                        }),
+                                    ],
+                                    selected:
+                                        dataSources.size === 1
+                                            ? [
+                                                  dataSource || noDataSourceValue,
+                                              ]
+                                            : [],
+                                    placeholder: 'Auto fill',
+                                })}
+                                    ${listen(ViraDropdown.events.selectedValuesChange, (event) => {
+                                        const newDataSource = check.isEnumValue(
+                                            event.detail[0],
+                                            DemoDataSource,
+                                        )
+                                            ? event.detail[0]
+                                            : undefined;
+                                        updateFields(
+                                            fields.map((field) => {
+                                                return {
+                                                    ...field,
+                                                    customData: newDataSource,
+                                                };
+                                            }),
+                                        );
+                                    })}
+                                ></${ViraDropdown}>
+                            `;
+                        },
+                        renderFieldListDetail({field}) {
+                            const dataSource = getDemoDataSource(field);
+                            return dataSource
+                                ? html`
+                                      <span
+                                          style=${css`
+                                              color: ${viraTheme.colors[
+                                                  'vira-grey-foreground-placeholder'
+                                              ].foreground.value};
+                                          `}
+                                      >
+                                          ${demoDataSourceLabels[dataSource]}
+                                      </span>
+                                  `
+                                : nothing;
+                        },
                     })}
                         ${listen(PdfVirFormEditor.events.assigneesChange, (event) => {
                             updateState({
-                                assignees: event.detail,
+                                assignees: event.detail.assignees,
                             });
-                            void localDbClient.set.assignees(event.detail);
+                            void localDbClient.set.assignees(event.detail.assignees);
+                            saveFields(event.detail.fields);
                         })}
                         ${listen(PdfVirFormEditor.events.fieldsChange, (event) => {
-                            const formFieldsByPdf = {
-                                ...state.formFieldsByPdf,
-                                [state.selectedPdf]: event.detail,
-                            };
-                            updateState({
-                                formFieldsByPdf,
-                            });
-                            void localDbClient.set.formFields(formFieldsByPdf);
+                            saveFields(event.detail);
                         })}
                     ></${PdfVirFormEditor}>
                 `;
@@ -173,7 +261,7 @@ export const VirDemo = defineElement()({
             [DemoMode.FormFiller]() {
                 const fields = state.formFieldsByPdf[state.selectedPdf] ?? [];
                 const values = state.formValuesByPdf[state.selectedPdf] ?? {};
-                const unfilledCount = findUnfilledRequiredPdfFormFields({
+                const isComplete = !findUnfilledRequiredPdfFormFields({
                     fields,
                     values,
                     assigneeId: state.fillingAssigneeId,
@@ -214,9 +302,9 @@ export const VirDemo = defineElement()({
                         ></${ViraDropdown}>
                         <p>
                             ${fields.length
-                                ? unfilledCount
-                                    ? `${unfilledCount} required field(s) left to fill.`
-                                    : 'All required fields are filled.'
+                                ? isComplete
+                                    ? 'All required fields are filled.'
+                                    : 'Required fields are left to fill.'
                                 : 'Add fields in Build mode first.'}
                         </p>
                         ${state.adoptedSignerName
@@ -340,7 +428,7 @@ export const VirDemo = defineElement()({
                 ></${ViraDropdown}>
                 <${ViraButton.assign({
                     text: 'Reset demo',
-                    icon: pdfVirIcons.reset,
+                    icon: pdfVirIcons.resetZoom,
                     color: ViraColorVariant.Danger,
                     buttonEmphasis: ViraEmphasis.Subtle,
                 })}
